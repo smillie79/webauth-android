@@ -51,7 +51,8 @@ This repository is the public source for the White Rabbit WebAuth Android client
 - **D-23 genuine process-death tests**: debug-only `:crashvictim` process is killed with `Process.killProcess` while holding an open Room transaction or running migration (sync commit, deletion confirmation, signing completion, legacy import, final cutover); the test reopens the database, verifies no partial commit and a successful retry. Release builds do not include the service.
 - **D-23 round 5c**: real-socket interrupted-download tests (dropped fixed-length/chunked transfers, digest mismatch and non-PDF body preserve the previous file with no temp file; valid download replaces atomically); `-PwebauthRoomCutover=true` enables the cutover for a single debug install (default remains **false**); manual on-device trial script `docs/QA_ROOM_CUTOVER.md`.
 - **QA trial round 6**: unlock screen never shown over a live session and no stranded `Deriving key…` (`UnlockFlowPolicy`); offline live session stays open; unknown signing warning stays visible; scope/account cleanup now clears signing operations, delivery attempts and document publications (Q-6). Server blockers fixed on CT106: `webauth-docs` WAL directory ACL and a narrow ModSecurity exception for `DELETE /vault-api/v1/account`. All 14 manual trial steps pass; see `docs/QA_ROOM_CUTOVER-RESULTS.md`.
-- 135 JVM unit tests and 89 Android instrumentation tests; combined coverage 38.4% line / 28.8% branch. D-15..D-21, D-24..D-27, D-28..D-37, D-38..D-41, D-22/D-23 and Q-1..Q-6 fixes are implemented and verified (D-26 parser validation added; authoritative revision/digest pending backend); document download revision guards, the decision to enable the cutover by default, backend operation-ID/status contracts, backend failure tests and end-to-end UI tests are still open.
+- **Round 7**: Room storage is **on by default** on this development branch (`ROOM_CUTOVER_ENABLED=true`; kill switch `-PwebauthRoomCutover=false`); signing journal is account-scoped (`signing:v1`, Q-7) so duplicate-signing protection survives key rotation and is cleared only by account deletion; listing truncation check extracted to `VaultSyncPolicy.listingIsTruncated`. Steps 11–13 re-verified on device.
+- 140 JVM unit tests and 90 Android instrumentation tests; combined coverage 38.5% line / 29.0% branch. D-15..D-21, D-24..D-27, D-28..D-37, D-38..D-41, D-22/D-23 and Q-1..Q-7 fixes are implemented and verified (D-26 parser validation added; authoritative revision/digest pending backend); document download revision guards, production release, backend operation-ID/status contracts, backend failure tests and end-to-end UI tests are still open.
 
 See [CHANGELOG.md](CHANGELOG.md), [docs/CONSISTENCY_ARCHITECTURE.md](docs/CONSISTENCY_ARCHITECTURE.md), [docs/BACKEND_CONTRACTS.md](docs/BACKEND_CONTRACTS.md) and [docs/TESTING.md](docs/TESTING.md).
 
@@ -76,8 +77,8 @@ The server is the enforcement point for authentication, authorisation, rate limi
 ## What this repository contains
 
 - The native Android client: `app/src/main/`
-- JVM unit tests: `app/src/test/` (135 unit tests)
-- Android instrumentation tests: `app/src/androidTest/` (89 tests)
+- JVM unit tests: `app/src/test/` (140 unit tests)
+- Android instrumentation tests: `app/src/androidTest/` (90 tests)
 - Gradle build configuration, wrapper and ProGuard rules
 - `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` and `.gitignore`
 - Public brand image and screenshots under `docs/`

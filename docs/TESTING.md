@@ -16,9 +16,10 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-19)
 
-- **135 JVM unit tests** pass.
-- **89 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **Measured combined coverage:** 38.4% line, 28.8% branch, 39.0% instruction, 43.3% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
+- **140 JVM unit tests** pass.
+- **90 Android instrumentation tests** pass on an Android 14 API 34 emulator.
+- **Measured combined coverage:** 38.5% line, 29.0% branch, 39.1% instruction, 43.4% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
+- **Cutover default:** `ROOM_CUTOVER_ENABLED` is `true` by default; both test suites also pass with `-PwebauthRoomCutover=false` (kill switch).
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
 
@@ -47,6 +48,7 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 
 - D-23 round 5c: process kill during the first legacy import and during the final cutover (legacy remains the single authority; retry completes); `InterruptedDownloadTest` drops real HTTP transfers (fixed-length and chunked) mid-body and checks the previous document survives with no temp file. Manual cutover trial: `docs/QA_ROOM_CUTOVER.md` (`./gradlew installDebug -PwebauthRoomCutover=true`).
 - QA trial round 6: `UnlockFlowPolicyTest` (8) covers live-session, stale-epoch, offline and unlock-result decisions; `D22RoomPathInstrumentedTest.forgettingScopeOrAccountRemovesLocalVaultData` now seeds signing operations, delivery attempts and document publications and verifies scope/account cleanup removes them. Manual 14-step on-device trial completed with fixes (results: `docs/QA_ROOM_CUTOVER-RESULTS.md`).
+- Round 7: `D22SigningJournalTest` verifies the account signing scope (`signing:v1`) is independent of the vault key; `D22SigningJournalInstrumentedTest.signingHistorySurvivesKeyRotationButNotAccountDeletion` verifies rotation preserves and account deletion removes signing history; `VaultSyncPolicyTest` covers `listingIsTruncated`; device re-run of steps 11–13 passed on the cutover-on default build.
 
 ## Known gaps (not yet adequate)
 

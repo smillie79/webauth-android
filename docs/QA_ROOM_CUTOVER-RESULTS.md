@@ -85,3 +85,27 @@ top-level `emailed`; it recorded `SIGNED` / `ACCEPTED` with an email delivery at
 
 The AVD originally had `hw.camera.front = none`; it was temporarily set to `emulated` for the step-12
 selfie capture and restored to `none` after the trial.
+
+## Round 7 re-check (steps 11–13, default cutover-on build, 2026-12-19)
+
+Build: normal `./gradlew installDebug` (generated `ROOM_CUTOVER_ENABLED = true`). Fresh throwaway
+account `ian+qa-r7-20261219@white-rabbit.com.au`; deleted at the end.
+
+- **Step 11 — PASS:** signed `qa-r7a.pdf` before rotation → DB `signing_operations` row under
+  `vault_id = signing:v1`, state `SIGNED`, delivery `ACCEPTED`. Rotated the vault key without
+  restarting the app, returned to Vault: opened directly with the new key, new vault scope
+  `LEGACY_RETIRED`, old scope gone, item intact. The signing record survived unchanged under
+  `signing:v1`.
+- **Step 12 — PASS (Q-7):** signing `qa-r7a.pdf` again after rotation still showed `Already signed`
+  (proving the account-scoped journal survived rotation); CANCEL left exactly one signing record.
+- **Step 13 — PASS:** airplane mode during upload of `qa-r7c.pdf` kept `The signing outcome is
+  unknown … It will not be retried automatically …` on screen; DB has one `SIGNED/ACCEPTED` and one
+  `RECONCILIATION_REQUIRED/transport_failure` row, both `vault_id = signing:v1`. Signing `qa-r7c.pdf`
+  again showed `May already be signed`.
+- **Account deletion cleanup — PASS:** `DELETE /vault-api/v1/account` returned 200; server account
+  and devices 0; app Room tables all 0 (`vault_items`, `signing_operations`, `delivery_attempts`,
+  `sync_metadata`, `item_version_records`, `document_publications`).
+
+Verification at round 7: **140 JVM tests** and **90 Android instrumentation tests** pass with the
+default cutover-on build and with `-PwebauthRoomCutover=false`; `lintDebug` and debug/signed
+release/AAB builds pass; coverage 38.5% line / 29.0% branch (39.1% instruction, 43.4% method).
