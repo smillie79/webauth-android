@@ -16,6 +16,9 @@ android {
         versionCode 64
         versionName "1.13.3"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        // D-22: the production switch to Room. Off until the screens have been
+        // verified on the Room path; flip to true for a deliberate rollout.
+        buildConfigField "boolean", "ROOM_CUTOVER_ENABLED", "false"
     }
 
     def ksPath = System.getenv("WEBAUTH_KEYSTORE")

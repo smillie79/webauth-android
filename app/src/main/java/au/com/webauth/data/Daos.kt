@@ -23,6 +23,9 @@ interface VaultItemDao {
 
     @Query("DELETE FROM vault_items WHERE account_id = :accountId AND vault_id = :vaultId")
     suspend fun clearScope(accountId: String, vaultId: String)
+
+    @Query("DELETE FROM vault_items WHERE account_id = :accountId")
+    suspend fun clearAccount(accountId: String)
 }
 
 @Dao
@@ -38,6 +41,12 @@ interface DeletionOperationDao {
 
     @Query("DELETE FROM deletion_operations WHERE operation_id = :operationId")
     suspend fun delete(operationId: String)
+
+    @Query("DELETE FROM deletion_operations WHERE account_id = :accountId AND vault_id = :vaultId")
+    suspend fun clearScope(accountId: String, vaultId: String)
+
+    @Query("DELETE FROM deletion_operations WHERE account_id = :accountId")
+    suspend fun clearAccount(accountId: String)
 }
 
 @Dao
@@ -74,6 +83,12 @@ interface SyncMetadataDao {
 
     @Query("DELETE FROM sync_metadata WHERE account_id = :accountId AND vault_id = :vaultId AND metadata_key = :key")
     suspend fun delete(accountId: String, vaultId: String, key: String)
+
+    @Query("DELETE FROM sync_metadata WHERE account_id = :accountId AND vault_id = :vaultId")
+    suspend fun clearScope(accountId: String, vaultId: String)
+
+    @Query("DELETE FROM sync_metadata WHERE account_id = :accountId")
+    suspend fun clearAccount(accountId: String)
 }
 
 
@@ -102,4 +117,10 @@ interface ItemVersionRecordDao {
 
     @Upsert
     suspend fun upsert(record: ItemVersionRecordEntity)
+
+    @Query("DELETE FROM item_version_records WHERE account_id = :accountId AND vault_id = :vaultId")
+    suspend fun clearScope(accountId: String, vaultId: String)
+
+    @Query("DELETE FROM item_version_records WHERE account_id = :accountId")
+    suspend fun clearAccount(accountId: String)
 }

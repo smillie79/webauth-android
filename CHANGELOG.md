@@ -8,6 +8,7 @@ Unreleased development branch (`release/1.13.3`). Google Play production and `we
 
 ### Implemented so far
 
+- **D-22 vault path wired to the repository** (round 5): `VaultStore` storage routing, `SyncBookkeeping` (legacy/Room), single-transaction Room sync commit, journalled durable deletes with next-sync reconciliation, Room recording of accepted edits, scope cleanup on key rotation and account deletion, Room-native scopes after retirement. Production cutover gated by `BuildConfig.ROOM_CUTOVER_ENABLED` (off). New tests: `D22StorageRoutingTest`, `D22RoomPathInstrumentedTest`.
 - **Room transactional consistency store** (Room 2.8.5 + KSP): encrypted-payload vault item records, deletion operations, signing operations with separate signing/delivery state, document publication revisions and sync metadata.
 - **`VaultRepository`** application-scoped coordinator: canonical operation payload binding (`409 operation_payload_mismatch` semantics), durable deletion intent before submit, transactional confirmation/rejection restoration/reconciliation, monotonic signing and delivery state machines, revision-guarded document publication, local-first eligible item loading with quarantine only for affected unresolved deletions.
 - **`AtomicFiles`**: temp file in destination directory, bounded copy, flush + fd sync, atomic move/replace with no delete-then-copy fallback, stale temp cleanup that preserves active files and tolerates clock jumps.

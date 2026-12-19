@@ -46,9 +46,11 @@ import au.com.webauth.VaultItem
 import au.com.webauth.VaultPrefs
 import au.com.webauth.VaultSession
 import au.com.webauth.VaultSyncPolicy
-import au.com.webauth.data.LegacyVaultMigrationCoordinator
 import au.com.webauth.data.MigrationCheck
+import au.com.webauth.data.RoomBookkeeping
+import au.com.webauth.data.StorageMode
 import au.com.webauth.data.VaultRepository
+import au.com.webauth.data.VaultStore
 import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -706,13 +708,28 @@ class VaultFragment : Fragment() {
                     !VaultSession.isCurrent(generation) ||
                     cacheGate.currentRevision() != cacheRevision
             try {
+                // D-22: one durable decision per sync about which store is authoritative.
+                val store = VaultStore(context)
+                val mode = store.resolveModeOrNull(key)
+                if (mode == null) {
+                    if (isStale()) return@launch
+                    statusView?.setTextColor(Palette.RED)
+                    statusView?.text = "The local vault database could not be opened. Lock and unlock to retry."
+                    return@launch
+                }
                 if (allItems.isEmpty()) {
                     val cached = try {
-                        withContext(Dispatchers.IO) {
-                            cacheGate.withRead { VaultCache(context).load(key) }
+                        when (mode) {
+                            is StorageMode.Legacy -> withContext(Dispatchers.IO) {
+                                cacheGate.withRead { VaultCache(context).load(key) }
+                            }
+                            is StorageMode.Room -> store.repository.eligibleVaultItems(mode.scope, key)
                         }
-                    } catch (exc: VaultCacheException) {
-                        cacheProblem = exc.message ?: "The saved local vault cache could not be read."
+                    } catch (exc: CancellationException) {
+                        throw exc
+                    } catch (exc: Exception) {
+                        if (mode is StorageMode.Legacy && exc !is VaultCacheException) throw exc
+                        cacheProblem = exc.message ?: "The saved local vault could not be read."
                         emptyList()
                     }
                     if (isStale()) return@launch
@@ -725,19 +742,13 @@ class VaultFragment : Fragment() {
                         statusView?.text = cacheProblem
                     }
                 }
-                if (cacheProblem == null) {
+                if (cacheProblem == null && mode is StorageMode.Legacy) {
                     // Verify a snapshot into the transactional store once per vault
                     // scope. Legacy storage remains authoritative until an explicit
                     // cutover (D-32); the legacy cache is never modified here.
                     migrationNote = withContext(Dispatchers.IO) {
                         try {
-                            val appContext = context.applicationContext
-                            val coordinator = LegacyVaultMigrationCoordinator(
-                                repository = VaultRepository.getInstance(appContext),
-                                cache = VaultCache(appContext),
-                                prefs = VaultPrefs(appContext),
-                            )
-                            when (coordinator.ensureMigrated(key)) {
+                            when (store.coordinator().ensureMigrated(key)) {
                                 MigrationCheck.CutoverPending ->
                                     "Local consistency store cutover pending"
                                 is MigrationCheck.Failed ->
@@ -752,11 +763,15 @@ class VaultFragment : Fragment() {
                     }
                     if (isStale()) return@launch
                 }
+                // Rollback/truncation bookkeeping lives with the authoritative store.
+                val books = store.bookkeeping(mode)
+                val listingRequestedAt = System.currentTimeMillis()
                 val remote = withContext(Dispatchers.IO) { VaultApi.listItems(token) }
                 if (isStale()) return@launch
                 var truncationIssue = false
                 var tombstoneIssue = false
-                val knownIds = prefs.knownItemIds()
+                val authenticatedTombstones = HashMap<String, Int>()
+                val knownIds = books.knownItemIds()
                 val remoteIds = remote.map { it.id }.toSet()
                 val remoteLiveIds = remote.filterNot { it.deleted }.map { it.id }.toSet()
                 if (knownIds.isNotEmpty() && !knownIds.all { it in remoteIds }) {
@@ -766,7 +781,7 @@ class VaultFragment : Fragment() {
                 // an encrypted tombstone that authenticates the delete.
                 for (item in remote) {
                     if (!item.deleted) continue
-                    val lastLive = prefs.itemLiveVersion(item.id)
+                    val lastLive = books.itemLiveVersion(item.id)
                     val authenticated = try {
                         if (item.format < 2 || item.ciphertext.isEmpty()) {
                             // Legacy tombstone: no verifiable ciphertext.
@@ -790,12 +805,18 @@ class VaultFragment : Fragment() {
                     if (!authenticated || VaultSyncPolicy.tombstoneIsInjection(lastLive, item.version)) {
                         tombstoneIssue = true
                     } else {
-                        prefs.noteItemVersion(item.id, item.version)
+                        books.noteItemVersion(item.id, item.version)
+                        authenticatedTombstones[item.id] = item.version
                     }
                 }
                 if (isStale()) return@launch
                 if (truncationIssue || tombstoneIssue) {
                     // Keep the last known-good cache and surface the discrepancy.
+                    // Authenticated tombstone versions are still recorded (as the
+                    // legacy path always did) so a later rollback is detectable.
+                    if (mode is StorageMode.Room && books is RoomBookkeeping) {
+                        store.repository.saveBookkeeping(mode.scope, books)
+                    }
                     statusView?.setTextColor(Palette.RED)
                     statusView?.text = "Integrity warning: the server returned an incomplete or rolled-back item set; showing the last known-good cache."
                     return@launch
@@ -805,7 +826,7 @@ class VaultFragment : Fragment() {
                 val decrypted = withContext(Dispatchers.Default) {
                     remote.filterNot { it.deleted }.mapNotNull { item ->
                         try {
-                            val highWater = prefs.itemVersionHighWater(item.id)
+                            val highWater = books.itemVersionHighWater(item.id)
                             if (item.version < highWater) {
                                 throw IllegalStateException("Rollback detected for ${item.id}")
                             }
@@ -816,13 +837,13 @@ class VaultFragment : Fragment() {
                                 item.version,
                                 item.ciphertext,
                                 item.nonce,
-                                allowLegacyV1 = !prefs.itemFormatIsV2(item.id),
+                                allowLegacyV1 = !books.itemFormatIsV2(item.id),
                             )
                             if (decryptedItem.format == 2) {
-                                prefs.noteItemFormatV2(item.id)
+                                books.noteItemFormatV2(item.id)
                             }
-                            prefs.noteItemVersion(item.id, item.version)
-                            prefs.noteItemLiveVersion(item.id, item.version)
+                            books.noteItemVersion(item.id, item.version)
+                            books.noteItemLiveVersion(item.id, item.version)
                             formats[item.id] = decryptedItem.format
                             VaultItem.fromJson(item.id, item.version, decryptedItem.plaintext)
                         } catch (_: Exception) {
@@ -844,7 +865,7 @@ class VaultFragment : Fragment() {
                         if (!VaultSession.isCurrent(generation) ||
                             cacheGate.currentRevision() != cacheRevision
                         ) break
-                        if (prefs.itemFormatIsV2(item.id) || formats[item.id] == 2 || !canMigrate) {
+                        if (books.itemFormatIsV2(item.id) || formats[item.id] == 2 || !canMigrate) {
                             result.add(item)
                             continue
                         }
@@ -869,9 +890,9 @@ class VaultFragment : Fragment() {
                             if (!VaultSession.isCurrent(generation) ||
                                 cacheGate.currentRevision() != cacheRevision
                             ) break
-                            prefs.noteItemVersion(item.id, newVersion)
-                            prefs.noteItemLiveVersion(item.id, newVersion)
-                            prefs.noteItemFormatV2(item.id)
+                            books.noteItemVersion(item.id, newVersion)
+                            books.noteItemLiveVersion(item.id, newVersion)
+                            books.noteItemFormatV2(item.id)
                             migrated++
                             result.add(item.copy(version = newVersion))
                         } catch (_: Exception) {
@@ -884,38 +905,102 @@ class VaultFragment : Fragment() {
                     result
                 }
                 if (isStale()) return@launch
-                // Items that failed verification fall back to their last
-                // known-good cached copy; one bad row no longer blocks the rest.
-                val visibleItems = if (badItemIds.isEmpty()) {
-                    migratedItems
-                } else {
-                    val byId = migratedItems.associateBy { it.id }.toMutableMap()
-                    val cachedItems = withContext(Dispatchers.IO) {
-                        cacheGate.withRead { VaultCache(context).load(key) }
-                    }
-                    for (item in cachedItems) {
-                        if (item.id in badItemIds) byId[item.id] = item
-                    }
-                    byId.values.toList()
-                }
-                if (isStale()) return@launch
-                val cacheFailure: Exception? = withContext(Dispatchers.IO) {
-                    try {
-                        cacheGate.saveIfCurrent(
-                            expectedRevision = cacheRevision,
-                            stillValid = { VaultSession.isCurrent(generation) },
-                        ) {
-                            VaultCache(context).save(visibleItems, key)
+                var visibleItems: List<VaultItem> = emptyList()
+                var storeFailure: Exception? = null
+                var roomCommit: VaultRepository.SyncCommitResult? = null
+                var pendingDeletions = 0
+                var storageNote: String? = null
+                when (mode) {
+                    is StorageMode.Legacy -> {
+                        // Items that failed verification fall back to their last
+                        // known-good cached copy; one bad row no longer blocks the rest.
+                        visibleItems = if (badItemIds.isEmpty()) {
+                            migratedItems
+                        } else {
+                            val byId = migratedItems.associateBy { it.id }.toMutableMap()
+                            val cachedItems = withContext(Dispatchers.IO) {
+                                cacheGate.withRead { VaultCache(context).load(key) }
+                            }
+                            for (item in cachedItems) {
+                                if (item.id in badItemIds) byId[item.id] = item
+                            }
+                            byId.values.toList()
                         }
-                        null
-                    } catch (exc: Exception) {
-                        exc
+                        if (isStale()) return@launch
+                        storeFailure = withContext(Dispatchers.IO) {
+                            try {
+                                cacheGate.saveIfCurrent(
+                                    expectedRevision = cacheRevision,
+                                    stillValid = { VaultSession.isCurrent(generation) },
+                                ) {
+                                    VaultCache(context).save(visibleItems, key)
+                                }
+                                null
+                            } catch (exc: Exception) {
+                                exc
+                            }
+                        }
+                        // A delete/refresh invalidated this sync while the cache save
+                        // was queued or running; its newer cache write must win.
+                        if (isStale()) return@launch
+                        books.noteKnownItemIds(remoteLiveIds)
+                        // D-22: only after the latest legacy cache is saved can the
+                        // final cutover capture it (no-op unless ROOM_CUTOVER_ENABLED).
+                        storageNote = try {
+                            when (val cutover = store.maybeCutover(key)) {
+                                null -> null
+                                is VaultRepository.CutoverResult.Completed -> "local store upgraded"
+                                VaultRepository.CutoverResult.AlreadyAuthoritative -> null
+                                else -> "local store upgrade pending (${cutover::class.simpleName})"
+                            }
+                        } catch (exc: CancellationException) {
+                            throw exc
+                        } catch (_: Exception) {
+                            "local store upgrade pending"
+                        }
+                    }
+                    is StorageMode.Room -> {
+                        // Items that failed verification simply keep their Room copy.
+                        books.noteKnownItemIds(remoteLiveIds)
+                        try {
+                            pendingDeletions = store.repository.reconcilePendingDeletions(
+                                scope = mode.scope,
+                                vaultKey = key,
+                                liveServerItems = migratedItems.associateBy { it.id },
+                                authenticatedTombstones = authenticatedTombstones,
+                                listingRequestedAt = listingRequestedAt,
+                            )
+                            roomCommit = store.repository.commitServerSync(
+                                scope = mode.scope,
+                                vaultKey = key,
+                                verifiedItems = migratedItems,
+                                authenticatedTombstones = authenticatedTombstones,
+                                serverItemIds = remoteIds,
+                                books = books as RoomBookkeeping,
+                                confirmedEpoch = operation.epoch,
+                            )
+                        } catch (exc: CancellationException) {
+                            throw exc
+                        } catch (exc: Exception) {
+                            storeFailure = exc
+                        }
+                        if (isStale()) return@launch
+                        visibleItems = store.repository.eligibleVaultItems(mode.scope, key)
+                        if (storeFailure == null) {
+                            // Room has now completed a sync on its own; the legacy
+                            // copy is no longer needed as a fallback.
+                            try {
+                                store.retireLegacyAfterRoomSync(mode.scope)
+                            } catch (exc: CancellationException) {
+                                throw exc
+                            } catch (_: Exception) {
+                                // Retirement is retried on the next sync.
+                            }
+                        }
                     }
                 }
-                // A delete/refresh invalidated this sync while the cache save
-                // was queued or running; its newer cache write must win.
                 if (isStale()) return@launch
-                prefs.noteKnownItemIds(remoteLiveIds)
+                val cacheFailure: Exception? = storeFailure
                 allItems = visibleItems
                 filterItems()
                 val summary = buildString {
@@ -924,6 +1009,12 @@ class VaultFragment : Fragment() {
                     if (migrationFailed > 0) append(" · $migrationFailed kept at v1")
                     if (badItemIds.isNotEmpty()) append(" · ${badItemIds.size} not verified")
                     if (migrationNote != null) append(" · $migrationNote")
+                    if (storageNote != null) append(" · $storageNote")
+                    roomCommit?.let { commit ->
+                        if (commit.conflicts.isNotEmpty()) append(" · ${commit.conflicts.size} in conflict")
+                        if (commit.awaitingReconciliation > 0) append(" · ${commit.awaitingReconciliation} awaiting server check")
+                    }
+                    if (pendingDeletions > 0) append(" · $pendingDeletions deletion(s) awaiting confirmation")
                     if (cacheProblem != null) append(" · local cache rebuilt")
                     if (cacheFailure != null) {
                         append(" · local cache not saved")
@@ -1017,6 +1108,14 @@ class VaultFragment : Fragment() {
                 syncJob?.cancel()
                 syncJob = null
                 cacheGate.invalidate()
+                // D-22: with Room authoritative, deletes go through the durable journal.
+                val store = VaultStore(appContext)
+                val mode = store.resolveModeOrNull(operation.vaultKey)
+                    ?: throw IllegalStateException("The local vault database could not be opened.")
+                if (mode is StorageMode.Room) {
+                    deleteItemViaRoom(store, mode, token, operation, item)
+                    return@launch
+                }
                 val newVersion = withContext(Dispatchers.IO) {
                     check(VaultSession.isCurrent(operation.generation)) { "Vault locked." }
                     VaultApi.deleteItem(
@@ -1064,6 +1163,56 @@ class VaultFragment : Fragment() {
                     android.widget.Toast.LENGTH_LONG,
                 ).show()
             }
+        }
+    }
+
+    /**
+     * D-22 delete on the Room path. INTENT and SUBMITTED are durable before the
+     * request leaves the device, so a crash or lost response can never leave
+     * the app unsure what happened: the next sync settles it from the server.
+     */
+    private suspend fun deleteItemViaRoom(
+        store: VaultStore,
+        mode: StorageMode.Room,
+        token: String,
+        operation: VaultSession.OperationContext,
+        item: VaultItem,
+    ) {
+        check(VaultSession.isCurrent(operation.generation)) { "Vault locked." }
+        val result = store.repository.deleteItemDurably(mode.scope, item) {
+            withContext(Dispatchers.IO) {
+                check(VaultSession.isCurrent(operation.generation)) { "Vault locked." }
+                VaultApi.deleteItem(
+                    token,
+                    item.id,
+                    item.type,
+                    item.version,
+                    operation.vaultKey,
+                    operation.epoch,
+                )
+            }
+        }
+        if (!isAdded || !VaultSession.isCurrent(operation.generation)) return
+        // Show exactly what Room now considers visible (pending deletes stay hidden).
+        allItems = store.repository.eligibleVaultItems(mode.scope, operation.vaultKey)
+        filterItems()
+        when (result) {
+            is VaultRepository.DurableDeleteResult.Deleted -> refreshItems()
+            is VaultRepository.DurableDeleteResult.Rejected -> android.widget.Toast.makeText(
+                requireContext(),
+                "Not deleted: ${result.message}",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            is VaultRepository.DurableDeleteResult.Pending -> {
+                statusView?.setTextColor(Palette.RED)
+                statusView?.text = "Delete sent but not confirmed (${result.message}). " +
+                    "The login stays hidden until the next sync confirms the outcome."
+            }
+            is VaultRepository.DurableDeleteResult.NotStarted -> android.widget.Toast.makeText(
+                requireContext(),
+                result.message,
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
         }
     }
 

@@ -3,6 +3,7 @@ package au.com.webauth.data
 import android.content.Context
 import androidx.room.withTransaction
 import au.com.webauth.LegacyVaultSource
+import au.com.webauth.VaultApiException
 import au.com.webauth.VaultItem
 import au.com.webauth.consistency.DeletionState
 import au.com.webauth.consistency.DeletionStateMachine
@@ -11,7 +12,9 @@ import au.com.webauth.consistency.DeliveryStateMachine
 import au.com.webauth.consistency.DocumentRevisionPolicy
 import au.com.webauth.consistency.ItemVersionDecision
 import au.com.webauth.consistency.ItemVersionPolicy
+import au.com.webauth.consistency.OperationPayload
 import au.com.webauth.consistency.OperationScope
+import au.com.webauth.consistency.OperationType
 import au.com.webauth.consistency.PublicationDecision
 import au.com.webauth.consistency.SigningState
 import au.com.webauth.consistency.SigningStateMachine
@@ -22,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 /**
  * Injected fault hooks used by tests to simulate process death / storage failure
@@ -42,6 +46,10 @@ class VaultRepository(
     private val faults: ConsistencyFaults = ConsistencyFaults.NONE,
 ) {
     private val mutex = Mutex()
+
+    /** D-22: deletions whose server call is running in this process right now. */
+    private val inFlightDeletions: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     companion object {
         @Volatile
@@ -925,72 +933,457 @@ class VaultRepository(
     ): ItemUpsertResult =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                db.withTransaction {
-                    val record = db.itemVersionRecordDao().find(
-                        item.accountId,
-                        item.vaultId,
-                        item.itemId,
-                    )
-                    // D-28: a persisted deletion version survives journal removal and
-                    // rejects any stale sync response at or below it.
-                    if (record != null && record.highestDeletedVersion > 0 &&
-                        item.version <= record.highestDeletedVersion
-                    ) {
-                        return@withTransaction ItemUpsertResult.REJECTED_DELETED
-                    }
-                    val existing = db.vaultItemDao().find(item.accountId, item.vaultId, item.itemId)
-                    val result = if (existing == null) {
-                        db.vaultItemDao().upsert(item)
-                        faults.beforeCommit("vault_item_upsert")
-                        ItemUpsertResult.APPLIED
-                    } else {
-                        val decision = ItemVersionPolicy.decide(
-                            localVersion = existing.version,
-                            incomingVersion = item.version,
-                            sameContent = ItemEquivalence.sameStoredContent(existing, item, vaultKey),
-                        )
-                        when (decision) {
-                            ItemVersionDecision.APPLY_INCOMING -> {
-                                db.vaultItemDao().upsert(item)
-                                faults.beforeCommit("vault_item_upsert")
-                                ItemUpsertResult.APPLIED
-                            }
-                            ItemVersionDecision.IDEMPOTENT -> ItemUpsertResult.IDEMPOTENT
-                            ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING -> ItemUpsertResult.PRESERVED_LOCAL
-                            ItemVersionDecision.CONFLICT_EQUAL_VERSION -> ItemUpsertResult.CONFLICT
-                        }
-                    }
-                    if (result == ItemUpsertResult.APPLIED || result == ItemUpsertResult.IDEMPOTENT) {
-                        val live = maxOf(
-                            record?.highestLiveVersion ?: 0,
-                            item.version,
-                            existing?.version ?: 0,
-                        )
-                        val epoch = maxOf(record?.lastConfirmedEpoch ?: 0, confirmedEpoch)
-                        if (record == null ||
-                            live != record.highestLiveVersion ||
-                            epoch != record.lastConfirmedEpoch
-                        ) {
-                            db.itemVersionRecordDao().upsert(
-                                ItemVersionRecordEntity(
-                                    accountId = item.accountId,
-                                    vaultId = item.vaultId,
-                                    itemId = item.itemId,
-                                    highestLiveVersion = live,
-                                    highestDeletedVersion = record?.highestDeletedVersion ?: 0,
-                                    lastConfirmedEpoch = epoch,
-                                    updatedAt = clock(),
-                                ),
-                            )
-                        }
-                        // The server has shown us this item is live: it no longer
-                        // needs reconciliation (D-38).
-                        removeFromReconciliation(item.accountId, item.vaultId, item.itemId)
-                    }
-                    result
-                }
+                db.withTransaction { upsertItemLocked(item, confirmedEpoch, vaultKey) }
             }
         }
+
+    /** Core of [upsertItem]. Caller must hold [mutex] and be inside a Room transaction. */
+    private suspend fun upsertItemLocked(
+        item: VaultItemEntity,
+        confirmedEpoch: Int,
+        vaultKey: ByteArray?,
+    ): ItemUpsertResult {
+        val record = db.itemVersionRecordDao().find(
+            item.accountId,
+            item.vaultId,
+            item.itemId,
+        )
+        // D-28: a persisted deletion version survives journal removal and
+        // rejects any stale sync response at or below it.
+        if (record != null && record.highestDeletedVersion > 0 &&
+            item.version <= record.highestDeletedVersion
+        ) {
+            return ItemUpsertResult.REJECTED_DELETED
+        }
+        val existing = db.vaultItemDao().find(item.accountId, item.vaultId, item.itemId)
+        val result = if (existing == null) {
+            db.vaultItemDao().upsert(item)
+            faults.beforeCommit("vault_item_upsert")
+            ItemUpsertResult.APPLIED
+        } else {
+            val decision = ItemVersionPolicy.decide(
+                localVersion = existing.version,
+                incomingVersion = item.version,
+                sameContent = ItemEquivalence.sameStoredContent(existing, item, vaultKey),
+            )
+            when (decision) {
+                ItemVersionDecision.APPLY_INCOMING -> {
+                    db.vaultItemDao().upsert(item)
+                    faults.beforeCommit("vault_item_upsert")
+                    ItemUpsertResult.APPLIED
+                }
+                ItemVersionDecision.IDEMPOTENT -> ItemUpsertResult.IDEMPOTENT
+                ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING -> ItemUpsertResult.PRESERVED_LOCAL
+                ItemVersionDecision.CONFLICT_EQUAL_VERSION -> ItemUpsertResult.CONFLICT
+            }
+        }
+        if (result == ItemUpsertResult.APPLIED || result == ItemUpsertResult.IDEMPOTENT) {
+            val live = maxOf(
+                record?.highestLiveVersion ?: 0,
+                item.version,
+                existing?.version ?: 0,
+            )
+            val epoch = maxOf(record?.lastConfirmedEpoch ?: 0, confirmedEpoch)
+            if (record == null ||
+                live != record.highestLiveVersion ||
+                epoch != record.lastConfirmedEpoch
+            ) {
+                db.itemVersionRecordDao().upsert(
+                    ItemVersionRecordEntity(
+                        accountId = item.accountId,
+                        vaultId = item.vaultId,
+                        itemId = item.itemId,
+                        highestLiveVersion = live,
+                        highestDeletedVersion = record?.highestDeletedVersion ?: 0,
+                        lastConfirmedEpoch = epoch,
+                        updatedAt = clock(),
+                    ),
+                )
+            }
+            // The server has shown us this item is live: it no longer
+            // needs reconciliation (D-38).
+            removeFromReconciliation(item.accountId, item.vaultId, item.itemId)
+        }
+        return result
+    }
+
+    // =====================================================================
+    // D-22: screen-facing operations used while Room is authoritative.
+    // =====================================================================
+
+    /** Outcome of committing one server sync into Room. */
+    data class SyncCommitResult(
+        val applied: Int,
+        val unchanged: Int,
+        val preservedLocal: List<String>,
+        val conflicts: List<String>,
+        val rejectedDeleted: List<String>,
+        val tombstonesApplied: Int,
+        val awaitingReconciliation: Int,
+    )
+
+    /** Outcome of a durable, journalled item deletion. */
+    sealed interface DurableDeleteResult {
+        /** Server confirmed; item removed and deletion floor recorded. */
+        data class Deleted(val serverVersion: Int) : DurableDeleteResult
+        /** Server definitively refused; the item stays visible. */
+        data class Rejected(val status: Int, val message: String) : DurableDeleteResult
+        /** Outcome unknown (network). Item stays hidden until the next sync reconciles it. */
+        data class Pending(val message: String) : DurableDeleteResult
+        /** Nothing was sent: the intent could not be recorded. */
+        data class NotStarted(val message: String) : DurableDeleteResult
+    }
+
+    private suspend fun requireRoomAuthority(scope: OperationScope) {
+        val authority = readAuthorityState(scope)
+        check(authority is AuthorityStateResult.Known && authority.state.roomAuthoritative) {
+            "Room is not authoritative for this vault (state: $authority)."
+        }
+    }
+
+    private suspend fun readBookkeepingLocked(scope: OperationScope): RoomBookkeeping {
+        val keys = listOf(
+            LegacyMigrationMetadata.KNOWN_ITEM_IDS,
+            LegacyMigrationMetadata.ITEM_VERSIONS,
+            LegacyMigrationMetadata.ITEM_LIVE_VERSIONS,
+            LegacyMigrationMetadata.ITEM_FORMATS_V2,
+        )
+        val rows = HashMap<String, String?>()
+        for (key in keys) rows[key] = db.syncMetadataDao().find(scope.accountId, scope.vaultId, key)?.value
+        return RoomBookkeeping.decode { key -> rows[key] }
+    }
+
+    private suspend fun writeBookkeepingLocked(scope: OperationScope, books: RoomBookkeeping) {
+        if (!books.isDirty()) return
+        val now = clock()
+        for ((key, value) in books.encodedRows()) upsertMetadataRow(scope, key, value, now)
+        books.markClean()
+    }
+
+    /** Load the Room copy of sync bookkeeping. Throws if a row is corrupt (fail closed). */
+    suspend fun loadBookkeeping(scope: OperationScope): RoomBookkeeping = withContext(Dispatchers.IO) {
+        db.withTransaction { readBookkeepingLocked(scope) }
+    }
+
+    /** Persist bookkeeping alone, e.g. when sync stops at an integrity warning. */
+    suspend fun saveBookkeeping(scope: OperationScope, books: RoomBookkeeping) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            db.withTransaction {
+                requireRoomAuthority(scope)
+                writeBookkeepingLocked(scope, books)
+            }
+        }
+    }
+
+    private fun entityFor(scope: OperationScope, item: VaultItem, vaultKey: ByteArray): VaultItemEntity {
+        val (ciphertext, nonce) = VaultItemCodec.encrypt(item, vaultKey)
+        return VaultItemEntity(
+            accountId = scope.accountId,
+            vaultId = scope.vaultId,
+            itemId = item.id,
+            type = item.type,
+            ciphertext = ciphertext,
+            nonce = nonce,
+            format = VaultItemCodec.LOCAL_FORMAT,
+            version = item.version,
+            folder = item.folder,
+            updatedAt = clock(),
+        )
+    }
+
+    /**
+     * Commit one verified server sync in a single transaction: bookkeeping,
+     * authenticated tombstones (as deletion floors), and every verified item
+     * through the same version policy as [upsertItem].
+     *
+     * [serverItemIds] is every id the server listed (live and deleted,
+     * including ones that failed verification). A local item the server did
+     * not list at all gets no deletion floor (D-38); it is flagged for
+     * reconciliation instead.
+     */
+    suspend fun commitServerSync(
+        scope: OperationScope,
+        vaultKey: ByteArray,
+        verifiedItems: List<VaultItem>,
+        authenticatedTombstones: Map<String, Int>,
+        serverItemIds: Set<String>,
+        books: RoomBookkeeping,
+        confirmedEpoch: Int,
+    ): SyncCommitResult = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            db.withTransaction {
+                requireRoomAuthority(scope)
+                writeBookkeepingLocked(scope, books)
+                val now = clock()
+                var tombstonesApplied = 0
+                for ((itemId, deletedVersion) in authenticatedTombstones) {
+                    if (deletedVersion <= 0) continue
+                    if (db.vaultItemDao().deleteIfVersionAtMost(scope.accountId, scope.vaultId, itemId, deletedVersion) > 0) {
+                        tombstonesApplied++
+                    }
+                    recordVersionState(scope.accountId, scope.vaultId, itemId, 0, deletedVersion, confirmedEpoch, now)
+                    removeFromReconciliation(scope.accountId, scope.vaultId, itemId)
+                }
+                var applied = 0
+                var unchanged = 0
+                val preserved = ArrayList<String>()
+                val conflicts = ArrayList<String>()
+                val rejected = ArrayList<String>()
+                for (item in verifiedItems) {
+                    when (upsertItemLocked(entityFor(scope, item, vaultKey), confirmedEpoch, vaultKey)) {
+                        ItemUpsertResult.APPLIED -> applied++
+                        ItemUpsertResult.IDEMPOTENT -> unchanged++
+                        ItemUpsertResult.PRESERVED_LOCAL -> preserved += item.id
+                        ItemUpsertResult.CONFLICT -> conflicts += item.id
+                        ItemUpsertResult.REJECTED_DELETED -> rejected += item.id
+                    }
+                }
+                val unlisted = db.vaultItemDao()
+                    .forScope(scope.accountId, scope.vaultId)
+                    .map { it.itemId }
+                    .filter { it !in serverItemIds }
+                markReconciliationRequired(scope.accountId, scope.vaultId, unlisted)
+                faults.beforeCommit("server_sync_commit")
+                SyncCommitResult(
+                    applied = applied,
+                    unchanged = unchanged,
+                    preservedLocal = preserved,
+                    conflicts = conflicts,
+                    rejectedDeleted = rejected,
+                    tombstonesApplied = tombstonesApplied,
+                    awaitingReconciliation = readReconciliationSet(scope.accountId, scope.vaultId).size,
+                )
+            }
+        }
+    }
+
+    /**
+     * Record an item the server has just accepted (edit or create), together
+     * with its bookkeeping, in one transaction.
+     */
+    suspend fun recordServerAcceptedItem(
+        scope: OperationScope,
+        vaultKey: ByteArray,
+        item: VaultItem,
+        confirmedEpoch: Int,
+    ): ItemUpsertResult = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            db.withTransaction {
+                requireRoomAuthority(scope)
+                val books = readBookkeepingLocked(scope)
+                books.noteItemVersion(item.id, item.version)
+                books.noteItemLiveVersion(item.id, item.version)
+                books.noteItemFormatV2(item.id)
+                writeBookkeepingLocked(scope, books)
+                upsertItemLocked(entityFor(scope, item, vaultKey), confirmedEpoch, vaultKey)
+            }
+        }
+    }
+
+    /**
+     * Journalled deletion (the point of D-22 for deletes):
+     * INTENT is durable before anything is sent; SUBMITTED is recorded before
+     * the network call; the item is hidden from then on. A definitive refusal
+     * restores it; an unknown outcome leaves it hidden until the next sync
+     * reconciles it via [reconcilePendingDeletions].
+     */
+    suspend fun deleteItemDurably(
+        scope: OperationScope,
+        item: VaultItem,
+        submit: suspend () -> Int,
+    ): DurableDeleteResult {
+        val operationId = UUID.randomUUID().toString()
+        val payloadHash = OperationPayload(
+            scope = scope,
+            type = OperationType.DELETE_ITEM,
+            objectId = item.id,
+            parameters = mapOf("item_type" to item.type),
+            baseVersion = item.version,
+        ).sha256Hex()
+        val intent = recordDeletionIntent(scope, operationId, item.id, item.type, item.version, payloadHash)
+        if (intent != DeletionIntentResult.Persisted) {
+            return DurableDeleteResult.NotStarted("The deletion could not be recorded locally ($intent).")
+        }
+        inFlightDeletions.add(operationId)
+        try {
+            return submitRecordedDeletion(operationId, submit)
+        } finally {
+            inFlightDeletions.remove(operationId)
+        }
+    }
+
+    private suspend fun submitRecordedDeletion(
+        operationId: String,
+        submit: suspend () -> Int,
+    ): DurableDeleteResult {
+        if (markDeletionState(operationId, DeletionState.SUBMITTED) != StateUpdateResult.UPDATED) {
+            cancelDeletionBeforeSubmission(operationId, "submission_not_recorded")
+            return DurableDeleteResult.NotStarted("The deletion could not be recorded locally.")
+        }
+        val serverVersion = try {
+            submit()
+        } catch (exc: CancellationException) {
+            // May or may not have reached the server: stays SUBMITTED for reconciliation.
+            throw exc
+        } catch (exc: VaultApiException) {
+            if (DeletionFailurePolicy.isDefinitiveRefusal(exc.status)) {
+                rejectDeletionAndRestore(
+                    operationId,
+                    authoritativeItem = null,
+                    reasonCode = "server_refused_${exc.status}",
+                    reasonMessage = exc.message ?: "Server refused the deletion.",
+                )
+                completeDeletionReconciliation(operationId)
+                return DurableDeleteResult.Rejected(exc.status, exc.message ?: "Server refused the deletion.")
+            }
+            return DurableDeleteResult.Pending(exc.message ?: "Deletion outcome unknown.")
+        } catch (exc: Exception) {
+            return DurableDeleteResult.Pending(exc.message ?: "Deletion outcome unknown.")
+        }
+        val confirmed = applyDeletionConfirmation(operationId, serverVersion)
+        if (confirmed == StateUpdateResult.UPDATED || confirmed == StateUpdateResult.UNCHANGED) {
+            completeDeletionReconciliation(operationId)
+        }
+        return DurableDeleteResult.Deleted(serverVersion)
+    }
+
+    /**
+     * Settle journalled deletions against an authoritative server listing.
+     * Call before [commitServerSync]. Uses only the existing transactional
+     * transitions, so every step keeps the D-16/D-19/D-24/D-29 guarantees.
+     *
+     * - INTENT (never submitted, e.g. process died): cancelled, item reappears.
+     * - CONFIRMED/REJECTED: journal row completed.
+     * - SUBMITTED/RECONCILIATION_REQUIRED: confirmed if the server shows an
+     *   authenticated tombstone above the base version; restored if the server
+     *   still lists the item live; otherwise left hidden.
+     * - CONFLICT / unknown states: untouched (need resolveDeletionConflict).
+     *
+     * Operations still being submitted in this process, or recorded at or
+     * after [listingRequestedAt], are skipped: a listing fetched before the
+     * server processed a delete would otherwise "restore" a deleted item.
+     *
+     * Returns the number of operations still unresolved.
+     */
+    suspend fun reconcilePendingDeletions(
+        scope: OperationScope,
+        vaultKey: ByteArray,
+        liveServerItems: Map<String, VaultItem>,
+        authenticatedTombstones: Map<String, Int>,
+        listingRequestedAt: Long,
+    ): Int {
+        var unresolved = 0
+        for (op in unresolvedDeletions(scope)) {
+            if (op.operationId in inFlightDeletions || op.createdAt >= listingRequestedAt) {
+                unresolved++
+                continue
+            }
+            when (deletionStateOrNull(op)) {
+                DeletionState.INTENT -> cancelDeletionBeforeSubmission(op.operationId, "never_submitted")
+                DeletionState.CONFIRMED,
+                DeletionState.REJECTED,
+                -> completeDeletionReconciliation(op.operationId)
+                DeletionState.SUBMITTED,
+                DeletionState.RECONCILIATION_REQUIRED,
+                -> {
+                    val tombstone = authenticatedTombstones[op.itemId]
+                    val live = liveServerItems[op.itemId]
+                    when {
+                        tombstone != null && tombstone > op.baseVersion -> {
+                            applyDeletionConfirmation(op.operationId, tombstone)
+                            completeDeletionReconciliation(op.operationId)
+                        }
+                        live != null && live.version >= op.baseVersion -> {
+                            rejectDeletionAndRestore(
+                                op.operationId,
+                                authoritativeItem = entityFor(scope, live, vaultKey),
+                                reasonCode = "server_item_live",
+                                reasonMessage = "The server still lists this item.",
+                                vaultKey = vaultKey,
+                            )
+                            completeDeletionReconciliation(op.operationId)
+                        }
+                        else -> unresolved++
+                    }
+                }
+                else -> unresolved++
+            }
+        }
+        return unresolved
+    }
+
+    /**
+     * Remove every Room record for a vault scope. Used after key rotation (the
+     * old key's scope is dead: its rows are encrypted with a retired key) and
+     * account deletion. Storage authority for the scope is removed with it.
+     */
+    suspend fun forgetScope(scope: OperationScope) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            db.withTransaction {
+                db.vaultItemDao().clearScope(scope.accountId, scope.vaultId)
+                db.itemVersionRecordDao().clearScope(scope.accountId, scope.vaultId)
+                db.deletionOperationDao().clearScope(scope.accountId, scope.vaultId)
+                db.syncMetadataDao().clearScope(scope.accountId, scope.vaultId)
+            }
+        }
+    }
+
+    /** Remove every vault record for an account (all scopes). Used after account deletion. */
+    suspend fun forgetAccount(accountId: String) = withContext(Dispatchers.IO) {
+        require(accountId.isNotBlank()) { "accountId must not be blank" }
+        mutex.withLock {
+            db.withTransaction {
+                db.vaultItemDao().clearAccount(accountId)
+                db.itemVersionRecordDao().clearAccount(accountId)
+                db.deletionOperationDao().clearAccount(accountId)
+                db.syncMetadataDao().clearAccount(accountId)
+            }
+        }
+    }
+
+    /**
+     * After this process has retired legacy storage, a brand-new scope (e.g.
+     * after key rotation) has no legacy data to migrate. Start it directly on
+     * Room through the normal, legal authority transitions in one
+     * transaction. Returns true when the scope is (now) Room-authoritative.
+     */
+    suspend fun initializeRoomNativeScope(scope: OperationScope): Boolean = withContext(Dispatchers.IO) {
+        if (!LegacyVaultSource.isRetired()) return@withContext false
+        mutex.withLock {
+            db.withTransaction {
+                val authority = readAuthorityState(scope)
+                if (authority is AuthorityStateResult.Known && authority.state.roomAuthoritative) {
+                    return@withTransaction true
+                }
+                if (authority != AuthorityStateResult.NotStarted) return@withTransaction false
+                if (db.vaultItemDao().forScope(scope.accountId, scope.vaultId).isNotEmpty()) {
+                    return@withTransaction false
+                }
+                val path = listOf(
+                    StorageAuthorityState.NOT_STARTED,
+                    StorageAuthorityState.SNAPSHOT_VERIFIED,
+                    StorageAuthorityState.ROOM_AUTHORITATIVE,
+                    StorageAuthorityState.LEGACY_RETIRED,
+                )
+                for (index in 1 until path.size) {
+                    check(StorageAuthorityStateMachine.canTransition(path[index - 1], path[index])) {
+                        "Illegal authority transition ${path[index - 1]} -> ${path[index]}"
+                    }
+                }
+                val now = clock()
+                upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_VERSION, LegacyMigrationMetadata.CURRENT_VERSION, now)
+                upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_ITEM_COUNT, "0", now)
+                upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_VERIFIED, LegacyMigrationMetadata.CURRENT_VERSION, now)
+                upsertMetadataRow(
+                    scope,
+                    LegacyMigrationMetadata.STORAGE_AUTHORITY_STATE,
+                    StorageAuthorityState.LEGACY_RETIRED.name,
+                    now,
+                )
+                true
+            }
+        }
+    }
 
     suspend fun createSigningOperation(operation: SigningOperationEntity): SigningCreateResult =
         withContext(Dispatchers.IO) {

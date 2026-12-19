@@ -27,6 +27,9 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import au.com.webauth.data.StorageMode
+import au.com.webauth.data.VaultStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -245,9 +248,30 @@ class EditItemActivity : AppCompatActivity() {
                         itemVersion,
                         epoch = context.epoch,
                     )
-                    VaultPrefs(this@EditItemActivity).noteItemVersion(id, newVersion)
-                    VaultPrefs(this@EditItemActivity).noteItemLiveVersion(id, newVersion)
-                    VaultPrefs(this@EditItemActivity).noteItemFormatV2(id)
+                    // D-22: record the accepted version in whichever store is authoritative.
+                    // The server already has the change, so a local failure here must not
+                    // be reported as a failed save; the next sync repairs the local copy.
+                    val store = VaultStore(this@EditItemActivity)
+                    when (val mode = store.resolveModeOrNull(key)) {
+                        is StorageMode.Room -> try {
+                            store.repository.recordServerAcceptedItem(
+                                mode.scope,
+                                key,
+                                item.copy(version = newVersion),
+                                context.epoch,
+                            )
+                        } catch (exc: CancellationException) {
+                            throw exc
+                        } catch (_: Exception) {
+                            // Next sync re-applies the server copy.
+                        }
+                        is StorageMode.Legacy -> {
+                            VaultPrefs(this@EditItemActivity).noteItemVersion(id, newVersion)
+                            VaultPrefs(this@EditItemActivity).noteItemLiveVersion(id, newVersion)
+                            VaultPrefs(this@EditItemActivity).noteItemFormatV2(id)
+                        }
+                        null -> Unit
+                    }
                 }
                 finish()
             } catch (exc: Exception) {

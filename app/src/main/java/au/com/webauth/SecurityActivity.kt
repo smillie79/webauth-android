@@ -29,6 +29,7 @@ import au.com.webauth.ui.screenRoot
 import au.com.webauth.ui.text
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.switchmaterial.SwitchMaterial
+import au.com.webauth.data.VaultStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -250,6 +251,10 @@ class SecurityActivity : AppCompatActivity() {
                         ).show()
                         return@launch
                     }
+                    // D-22: the old key's Room scope dies with the old key. Compute it
+                    // now, before the old key is wiped below.
+                    val vaultStore = VaultStore(this@SecurityActivity)
+                    val oldScope = vaultStore.scopeFor(currentVaultKey)
                     var newVaultKey: ByteArray? = null
                     var newRecoveryCode: String? = null
                     var wrapped: CipherResult? = null
@@ -343,6 +348,7 @@ class SecurityActivity : AppCompatActivity() {
                             prefs.clearBiometricMaterial()
                             BiometricVault.resetKey()
                             VaultCache(this@SecurityActivity).clear()
+                            vaultStore.forgetScopeQuietly(oldScope)
                         } catch (_: Exception) {
                             // The rotation is committed. A cleanup failure must
                             // never be reported as a failed rotation.
@@ -416,6 +422,7 @@ class SecurityActivity : AppCompatActivity() {
                                     prefs.clearBiometricMaterial()
                                     BiometricVault.resetKey()
                                     VaultCache(this@SecurityActivity).clear()
+                                    vaultStore.forgetScopeQuietly(oldScope)
                                 }
                                 if (newRecoveryCode != null) {
                                     prefs.hasRecovery = true
@@ -520,6 +527,7 @@ class SecurityActivity : AppCompatActivity() {
                         check(deleted) { "Could not delete the account." }
                         VaultSession.clear()
                         VaultCache(this@SecurityActivity).clear()
+                        VaultStore(this@SecurityActivity).forgetAccountQuietly(prefs.email)
                         // The identity shared with Comsend belongs to the deleted
                         // account; stop sharing it (IdentityService also refuses
                         // while unpaired).
