@@ -18,7 +18,9 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // D-22: the production switch to Room. Off until the screens have been
         // verified on the Room path; flip to true for a deliberate rollout.
-        buildConfigField "boolean", "ROOM_CUTOVER_ENABLED", "false"
+        // For an on-device trial only: ./gradlew installDebug -PwebauthRoomCutover=true
+        buildConfigField "boolean", "ROOM_CUTOVER_ENABLED",
+            (project.findProperty("webauthRoomCutover") == "true" ? "true" : "false")
     }
 
     def ksPath = System.getenv("WEBAUTH_KEYSTORE")

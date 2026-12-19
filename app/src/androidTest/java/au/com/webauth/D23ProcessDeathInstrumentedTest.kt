@@ -12,6 +12,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import au.com.webauth.consistency.DeletionState
 import au.com.webauth.consistency.DeliveryState
 import au.com.webauth.consistency.SigningState
+import au.com.webauth.consistency.StorageAuthorityState
+import au.com.webauth.data.AuthorityStateResult
+import au.com.webauth.data.MigrationCheck
 import au.com.webauth.data.SigningOperationEntity
 import au.com.webauth.data.VaultRepository
 import au.com.webauth.data.WebAuthDatabase
@@ -57,13 +60,33 @@ class D23ProcessDeathInstrumentedTest {
         context.deleteDatabase(dbName)
         marker = File(context.cacheDir, "$dbName.inside")
         marker.delete()
+        clearLegacyPrefs()
     }
+
+    private fun clearLegacyPrefs() {
+        for (name in listOf("webauth_vault", "webauth_vault_cache")) {
+            context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
+        }
+    }
+
+    /**
+     * Legacy stores write with apply(); force them to disk so the victim
+     * process (which reads the files fresh) sees exactly what this process wrote.
+     */
+    private fun flushLegacyPrefs() {
+        for (name in listOf("webauth_vault", "webauth_vault_cache")) {
+            assertTrue(context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().commit())
+        }
+    }
+
+    private fun legacyItems() = listOf(CrashScenarios.item("a", 4), CrashScenarios.item("b", 1))
 
     @After
     fun tearDown() {
         victimPid()?.let { android.os.Process.killProcess(it) }
         context.deleteDatabase(dbName)
         marker.delete()
+        clearLegacyPrefs()
         LegacyVaultSource.resetForTest()
     }
 
@@ -234,6 +257,80 @@ class D23ProcessDeathInstrumentedTest {
                     repo.completeSigning(CrashScenarios.SIGN_OPERATION_ID, "crash-doc", "crash-hash", "https://verify/crash"),
                 )
                 assertEquals(SigningState.SIGNED.name, repo.signingOperation(CrashScenarios.SIGN_OPERATION_ID)!!.signingState)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    /** Kill during the first legacy import: no snapshot is half-verified; import retries cleanly. */
+    @Test
+    fun killedDuringLegacyImportLeavesLegacyAuthoritativeAndRetries() {
+        VaultPrefs(context).email = CrashScenarios.EMAIL
+        VaultCache(context).save(legacyItems(), key)
+        flushLegacyPrefs()
+
+        killVictimInside(CrashScenarios.LEGACY_IMPORT)
+
+        val db = openDb()
+        try {
+            runBlocking {
+                val repo = VaultRepository(db)
+                val state = (repo.authorityState(scope) as? AuthorityStateResult.Known)?.state
+                assertTrue(
+                    "interrupted import must not claim a verified snapshot (state=$state)",
+                    state == null || state == StorageAuthorityState.NOT_STARTED || state == StorageAuthorityState.IMPORTING,
+                )
+                assertTrue(db.vaultItemDao().forScope(scope.accountId, scope.vaultId).isEmpty())
+                // Legacy data untouched and still readable.
+                assertEquals(legacyItems(), VaultCache(context).loadReadOnly(key))
+                // Import completes after "restart".
+                val check = CrashScenarios.coordinator(context, repo).ensureMigrated(key)
+                assertTrue("retry must verify the snapshot, got $check", check is MigrationCheck.SnapshotVerified)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    /** Kill during the final cutover: legacy stays the single authority; cutover retries cleanly. */
+    @Test
+    fun killedDuringFinalCutoverKeepsLegacyAuthoritativeAndRetries() {
+        VaultPrefs(context).email = CrashScenarios.EMAIL
+        VaultCache(context).save(legacyItems(), key)
+        val setupDb = openDb()
+        try {
+            runBlocking {
+                val check = CrashScenarios.coordinator(context, VaultRepository(setupDb)).ensureMigrated(key)
+                assertTrue("setup must verify the snapshot, got $check", check is MigrationCheck.SnapshotVerified)
+            }
+        } finally {
+            setupDb.close()
+        }
+        // Legacy keeps taking writes after verification: c added.
+        val latest = legacyItems() + CrashScenarios.item("c", 1)
+        VaultCache(context).save(latest, key)
+        flushLegacyPrefs()
+
+        killVictimInside(CrashScenarios.LEGACY_CUTOVER)
+
+        val db = openDb()
+        try {
+            runBlocking {
+                val repo = VaultRepository(db)
+                val state = (repo.authorityState(scope) as AuthorityStateResult.Known).state
+                assertFalse("Room must not be authoritative after an interrupted cutover", state.roomAuthoritative)
+                assertNull("c must not have been merged", db.vaultItemDao().find(scope.accountId, scope.vaultId, "c"))
+                assertEquals(latest, VaultCache(context).loadReadOnly(key))
+                assertFalse("this process never retired legacy", LegacyVaultSource.isRetired())
+                // Cutover completes after "restart"; the latest legacy write is included.
+                val result = CrashScenarios.coordinator(context, repo).performFinalCutover(key)
+                assertTrue("retry must complete, got $result", result is VaultRepository.CutoverResult.Completed)
+                assertNotNull(db.vaultItemDao().find(scope.accountId, scope.vaultId, "c"))
+                assertEquals(
+                    AuthorityStateResult.Known(StorageAuthorityState.ROOM_AUTHORITATIVE),
+                    repo.authorityState(scope),
+                )
             }
         } finally {
             db.close()

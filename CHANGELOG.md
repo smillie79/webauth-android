@@ -8,6 +8,7 @@ Unreleased development branch (`release/1.13.3`). Google Play production and `we
 
 ### Implemented so far
 
+- **D-23 round 5c**: process-kill tests for legacy import and final cutover; real-socket interrupted-download tests (`VaultApi.receiveDocument` extracted, behaviour unchanged); on-device cutover trial script `docs/QA_ROOM_CUTOVER.md`; `-PwebauthRoomCutover=true` enables the cutover for a single debug install (default stays off).
 - **D-22 durable signing journal** in `DocumentsActivity`: digest-bound PREPARED record before upload, unknown outcomes never auto-resubmitted, duplicate-signing confirmation, delivery recorded separately.
 - **D-23 genuine process-death tests**: debug-only `:crashvictim` service killed with `Process.killProcess` mid-transaction (sync commit, deletion confirmation, signing completion).
 - **D-22 vault path wired to the repository** (round 5): `VaultStore` storage routing, `SyncBookkeeping` (legacy/Room), single-transaction Room sync commit, journalled durable deletes with next-sync reconciliation, Room recording of accepted edits, scope cleanup on key rotation and account deletion, Room-native scopes after retirement. Production cutover gated by `BuildConfig.ROOM_CUTOVER_ENABLED` (off). New tests: `D22StorageRoutingTest`, `D22RoomPathInstrumentedTest`.

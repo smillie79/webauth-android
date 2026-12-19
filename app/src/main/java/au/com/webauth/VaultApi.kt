@@ -1159,38 +1159,7 @@ object VaultApi {
             }
             val code = connection.responseCode
             if (code in 200..299) {
-                val expectedLength = connection.getHeaderField("Content-Length")?.trim()?.toLongOrNull()
-                val expectedDigest = sequenceOf(
-                    "X-WebAuth-Document-SHA256",
-                    "X-Document-SHA256",
-                    "X-Content-SHA256",
-                ).mapNotNull { connection.getHeaderField(it)?.trim() }
-                    .firstOrNull { it.isNotEmpty() }
-                    ?: connection.getHeaderField("Digest")
-                        ?.substringAfter("sha-256=", "")
-                        ?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                val input = connection.inputStream
-                input.use {
-                    try {
-                        AtomicFiles.replaceFromInput(it, target, maxBytes) { temp ->
-                            DocumentValidation.requireNonEmpty(temp)
-                            DocumentValidation.requireExpectedLength(temp, expectedLength)
-                            if (expectedDigest != null) {
-                                DocumentValidation.requireSha256(temp, expectedDigest)
-                            }
-                            DocumentValidation.requirePdf(temp)
-                            validator(temp)
-                        }
-                    } catch (_: BoundedIo.TooLargeException) {
-                        throw VaultApiException(code, "The download was larger than the allowed limit.")
-                    } catch (exc: DocumentValidationException) {
-                        throw VaultApiException(code, exc.message ?: "Downloaded document failed validation; the previous copy was preserved.")
-                    } catch (exc: AtomicReplaceUnavailableException) {
-                        throw VaultApiException(code, exc.message ?: "Could not safely replace the existing document; the previous copy was preserved.")
-                    }
-                }
-                return target
+                return receiveDocument(code, { name -> connection.getHeaderField(name) }, connection.inputStream, target, maxBytes, validator)
             }
             val error = connection.errorStream?.use {
                 try {
@@ -1212,6 +1181,55 @@ object VaultApi {
         } finally {
             connection.disconnect()
         }
+    }
+
+    /**
+     * Receive a successful document download body and publish it atomically:
+     * the previous file is replaced only after the complete body passes
+     * length, digest, PDF-structure and [validator] checks. An interrupted
+     * transfer (connection dropped, short body) leaves the previous file and
+     * no temporary file behind. IOExceptions propagate to the caller.
+     * Separated from the HTTP plumbing so it can be tested over a real socket.
+     */
+    internal fun receiveDocument(
+        code: Int,
+        header: (String) -> String?,
+        input: java.io.InputStream,
+        target: File,
+        maxBytes: Long,
+        validator: (File) -> Unit = {},
+    ): File {
+        val expectedLength = header("Content-Length")?.trim()?.toLongOrNull()
+        val expectedDigest = sequenceOf(
+            "X-WebAuth-Document-SHA256",
+            "X-Document-SHA256",
+            "X-Content-SHA256",
+        ).mapNotNull { header(it)?.trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?: header("Digest")
+                ?.substringAfter("sha-256=", "")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        input.use {
+            try {
+                AtomicFiles.replaceFromInput(it, target, maxBytes) { temp ->
+                    DocumentValidation.requireNonEmpty(temp)
+                    DocumentValidation.requireExpectedLength(temp, expectedLength)
+                    if (expectedDigest != null) {
+                        DocumentValidation.requireSha256(temp, expectedDigest)
+                    }
+                    DocumentValidation.requirePdf(temp)
+                    validator(temp)
+                }
+            } catch (_: BoundedIo.TooLargeException) {
+                throw VaultApiException(code, "The download was larger than the allowed limit.")
+            } catch (exc: DocumentValidationException) {
+                throw VaultApiException(code, exc.message ?: "Downloaded document failed validation; the previous copy was preserved.")
+            } catch (exc: AtomicReplaceUnavailableException) {
+                throw VaultApiException(code, exc.message ?: "Could not safely replace the existing document; the previous copy was preserved.")
+            }
+        }
+        return target
     }
 
     private fun openAuthedConnection(

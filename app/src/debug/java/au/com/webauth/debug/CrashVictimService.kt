@@ -38,7 +38,7 @@ class CrashVictimService : Service() {
             val db = Room.databaseBuilder(appContext, WebAuthDatabase::class.java, dbName)
                 .addMigrations(WebAuthDatabase.MIGRATION_1_2)
                 .build()
-            runBlocking { CrashScenarios.run(scenario, VaultRepository(db, faults = faults)) }
+            runBlocking { CrashScenarios.run(scenario, VaultRepository(db, faults = faults), appContext) }
         }, "crash-victim").start()
         return Binder()
     }
