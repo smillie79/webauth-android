@@ -5,6 +5,7 @@ import android.util.Base64
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import au.com.webauth.LegacyVaultSource
 import au.com.webauth.MetadataReadResult
 import au.com.webauth.consistency.StorageAuthorityState
 import au.com.webauth.data.AuthorityStateResult
@@ -54,8 +55,19 @@ class LegacyVaultMigrationInstrumentedTest {
     private val vaultKey = ByteArray(32) { (it + 7).toByte() }
     private val email = "migration-test@example.test"
 
+    /** Tests hold the cutover ticket but never retire legacy, so later legacy saves still work. */
+    private suspend fun <T> withCutoverTicket(block: suspend (LegacyVaultSource.CutoverTicket) -> T): T {
+        val ticket = LegacyVaultSource.beginCutover()
+        try {
+            return block(ticket)
+        } finally {
+            LegacyVaultSource.endCutover(ticket, roomNowAuthoritative = false)
+        }
+    }
+
     @Before
     fun setUp() {
+        LegacyVaultSource.resetForTest()
         context = ApplicationProvider.getApplicationContext()
         dbName = "webauth-migration-${UUID.randomUUID()}.db"
         context.deleteDatabase(dbName)
@@ -65,6 +77,7 @@ class LegacyVaultMigrationInstrumentedTest {
 
     @After
     fun tearDown() {
+        LegacyVaultSource.resetForTest()
         context.deleteDatabase(dbName)
         context.getSharedPreferences("webauth_vault_cache", Context.MODE_PRIVATE).edit().clear().commit()
         context.getSharedPreferences("webauth_vault", Context.MODE_PRIVATE).edit().clear().commit()
@@ -309,11 +322,10 @@ class LegacyVaultMigrationInstrumentedTest {
                 (repo.authorityState(scope) as AuthorityStateResult.Known).state.roomAuthoritative,
             )
 
-            val cutover = repo.cutoverLegacySnapshot(
+            val cutover = withCutoverTicket { ticket -> repo.cutoverLegacySnapshot(
                 scope,
                 vaultKey,
-                snapshot(finalItems, finalMetadata),
-            )
+                snapshot(finalItems, finalMetadata), ticket) }
             assertEquals(
                 VaultRepository.CutoverResult.Completed(itemCount = 2, deletedCount = 1),
                 cutover,
@@ -382,11 +394,10 @@ class LegacyVaultMigrationInstrumentedTest {
                     }
                 },
             )
-            val failed = failing.cutoverLegacySnapshot(
+            val failed = withCutoverTicket { ticket -> failing.cutoverLegacySnapshot(
                 scope,
                 vaultKey,
-                snapshot(finalItems, finalMetadata),
-            )
+                snapshot(finalItems, finalMetadata), ticket) }
             assertTrue(failed is VaultRepository.CutoverResult.PersistenceFailed)
             // Exactly one authoritative store remains: legacy, with the verified snapshot unchanged.
             val state = (failing.authorityState(scope) as AuthorityStateResult.Known).state
@@ -402,11 +413,10 @@ class LegacyVaultMigrationInstrumentedTest {
         val reopenedDb = openDb()
         try {
             val restarted = VaultRepository(reopenedDb, clock = { 3_000L })
-            val retried = restarted.cutoverLegacySnapshot(
+            val retried = withCutoverTicket { ticket -> restarted.cutoverLegacySnapshot(
                 scope,
                 vaultKey,
-                snapshot(finalItems, finalMetadata),
-            )
+                snapshot(finalItems, finalMetadata), ticket) }
             assertEquals(VaultRepository.CutoverResult.Completed(2, 1), retried)
             assertEquals(
                 AuthorityStateResult.Known(StorageAuthorityState.ROOM_AUTHORITATIVE),
@@ -522,7 +532,7 @@ class LegacyVaultMigrationInstrumentedTest {
             )
             assertNull(repo.metadata(scope(), LegacyMigrationMetadata.MIGRATION_PENDING_DIGEST))
 
-            val cutover = repo.cutoverLegacySnapshot(scope(), vaultKey, latestSnapshot)
+            val cutover = withCutoverTicket { ticket -> repo.cutoverLegacySnapshot(scope(), vaultKey, latestSnapshot, ticket) }
             assertEquals(VaultRepository.CutoverResult.Completed(1, 0), cutover)
             assertEquals(updatedItems, repo.eligibleVaultItems(scope(), vaultKey))
             assertEquals(
@@ -566,7 +576,7 @@ class LegacyVaultMigrationInstrumentedTest {
 
             assertEquals(
                 VaultRepository.CutoverResult.Completed(2, 0),
-                repo.cutoverLegacySnapshot(scope, vaultKey, snapshot(items)),
+                withCutoverTicket { ticket -> repo.cutoverLegacySnapshot(scope, vaultKey, snapshot(items), ticket) },
             )
 
             // P2-20: cleanup persistence failure leaves ROOM_AUTHORITATIVE and pending.
@@ -668,7 +678,7 @@ class LegacyVaultMigrationInstrumentedTest {
             assertEquals(MigrationCheck.SnapshotVerified(2), coordinator.ensureMigrated(vaultKey))
             assertEquals(
                 VaultRepository.CutoverResult.Completed(2, 0),
-                repo.cutoverLegacySnapshot(firstScope, vaultKey, snapshot(items)),
+                withCutoverTicket { ticket -> repo.cutoverLegacySnapshot(firstScope, vaultKey, snapshot(items), ticket) },
             )
             assertEquals(items, repo.eligibleVaultItems(firstScope, vaultKey))
 
@@ -679,7 +689,7 @@ class LegacyVaultMigrationInstrumentedTest {
             assertEquals(MigrationCheck.SnapshotVerified(1), coordinator.ensureMigrated(vaultKey))
             assertEquals(
                 VaultRepository.CutoverResult.Completed(1, 0),
-                repo.cutoverLegacySnapshot(secondScope, vaultKey, snapshot(secondItems)),
+                withCutoverTicket { ticket -> repo.cutoverLegacySnapshot(secondScope, vaultKey, snapshot(secondItems), ticket) },
             )
             assertEquals(secondItems, repo.eligibleVaultItems(secondScope, vaultKey))
             // The first account's scope and records are untouched.

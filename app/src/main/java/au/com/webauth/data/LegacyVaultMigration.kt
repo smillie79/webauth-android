@@ -10,6 +10,8 @@ import au.com.webauth.VaultPrefs
 import au.com.webauth.consistency.OperationScope
 import au.com.webauth.consistency.StorageAuthorityState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -135,6 +137,8 @@ object LegacyMigrationMetadata {
     const val MIGRATION_SOURCE_REVISION = "migration_source_revision"
     const val MIGRATION_PENDING_DIGEST = "migration_pending_digest"
     const val MIGRATION_CUTOVER_DETECTED_AT = "migration_cutover_detected_at"
+    /** D-38: JSON array of item ids missing locally without deletion evidence. */
+    const val RECONCILIATION_REQUIRED_ITEM_IDS = "reconciliation_required_item_ids"
     const val CURRENT_VERSION = "1"
 }
 
@@ -421,5 +425,101 @@ class LegacyVaultMigrationCoordinator(
         } catch (exc: Exception) {
             return MigrationCheck.Failed(exc.message ?: "Local consistency store migration failed.")
         }
+    }
+
+    /**
+     * D-40: the ONLY production entry point for the final cutover.
+     *
+     * Sequence (all inside the process-wide [cutoverMutex]):
+     * 1. Freeze legacy writes ([LegacyVaultSource.beginCutover]).
+     * 2. Capture cache + metadata. No writer can run now, so this is final.
+     * 3. Merge, verify and commit ROOM_AUTHORITATIVE in one Room transaction.
+     * 4. Release: if Room is now authoritative, legacy is retired *before*
+     *    waiting writers wake, so they are redirected (they get
+     *    [au.com.webauth.LegacyStoreRetiredException]) rather than lost.
+     *
+     * A process kill anywhere before step 3 commits leaves legacy authoritative.
+     * A kill after it is handled at next start by [restoreWriteRouting].
+     */
+    suspend fun performFinalCutover(vaultKey: ByteArray): VaultRepository.CutoverResult {
+        val scope = VaultScopeIdentity.forVault(prefs.email, vaultKey)
+            ?: return VaultRepository.CutoverResult.NotReady(StorageAuthorityState.NOT_STARTED)
+        return cutoverMutex.withLock {
+            val ticket = try {
+                LegacyVaultSource.beginCutover()
+            } catch (exc: IllegalStateException) {
+                return@withLock VaultRepository.CutoverResult.VerificationFailed(
+                    exc.message ?: "Cutover could not start.",
+                )
+            }
+            var roomAuthoritative = false
+            try {
+                var cacheFailure: VaultCacheException? = null
+                val (revision, captured) = LegacyVaultSource.read {
+                    val present = cache.hasStoredCache()
+                    val items = if (present) {
+                        try {
+                            cache.loadReadOnly(vaultKey)
+                        } catch (exc: VaultCacheException) {
+                            cacheFailure = exc
+                            emptyList()
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    CapturedSource(present, items, prefs.legacyMetadataRead())
+                }
+                if (revision != ticket.revision) {
+                    return@withLock VaultRepository.CutoverResult.SourceChanged
+                }
+                cacheFailure?.let {
+                    return@withLock VaultRepository.CutoverResult.VerificationFailed(
+                        it.message ?: "The saved local vault cache could not be read.",
+                    )
+                }
+                if (!captured.hasStoredCache) {
+                    return@withLock VaultRepository.CutoverResult.VerificationFailed(
+                        "Legacy cache is missing at cutover.",
+                    )
+                }
+                val metadata = captured.metadataRead.toMetadataOrNull()
+                    ?: return@withLock VaultRepository.CutoverResult.VerificationFailed(
+                        "Legacy metadata is corrupt: " +
+                            captured.metadataRead.corruptReasons().joinToString("; "),
+                    )
+                val result = repository.cutoverLegacySnapshot(
+                    scope,
+                    vaultKey,
+                    LegacyVaultSnapshot(captured.items, metadata),
+                    ticket,
+                )
+                roomAuthoritative = result is VaultRepository.CutoverResult.Completed ||
+                    result == VaultRepository.CutoverResult.AlreadyAuthoritative
+                result
+            } finally {
+                LegacyVaultSource.endCutover(ticket, roomNowAuthoritative = roomAuthoritative)
+            }
+        }
+    }
+
+    /**
+     * P1-38: call on unlock, before anything writes to legacy storage. Reads the
+     * durable authority state from Room; if Room is authoritative (e.g. the
+     * process died right after the cutover committed), legacy writes are
+     * switched off so there is only ever one authoritative store.
+     *
+     * Returns true when Room is authoritative.
+     */
+    suspend fun restoreWriteRouting(vaultKey: ByteArray): Boolean {
+        val scope = VaultScopeIdentity.forVault(prefs.email, vaultKey) ?: return false
+        val authority = repository.authorityState(scope)
+        val roomAuthoritative = authority is AuthorityStateResult.Known && authority.state.roomAuthoritative
+        if (roomAuthoritative) LegacyVaultSource.markRetired()
+        return roomAuthoritative
+    }
+
+    companion object {
+        /** One cutover per process, across all coordinator instances. */
+        private val cutoverMutex = Mutex()
     }
 }

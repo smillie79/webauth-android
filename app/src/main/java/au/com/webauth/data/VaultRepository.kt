@@ -22,7 +22,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.security.MessageDigest
 
 /**
  * Injected fault hooks used by tests to simulate process death / storage failure
@@ -119,6 +118,8 @@ class VaultRepository(
         data class VerificationFailed(val detail: String) : CutoverResult
         /** Legacy source revision changed before commit; caller must recapture and retry. */
         data object SourceChanged : CutoverResult
+        /** Caller did not hold the cutover ticket (D-40); nothing was changed. */
+        data object CutoverNotHeld : CutoverResult
         data class PersistenceFailed(val error: Throwable) : CutoverResult
     }
 
@@ -740,6 +741,83 @@ class VaultRepository(
     private fun deletionStateOrNull(op: DeletionOperationEntity): DeletionState? =
         runCatching { DeletionState.valueOf(op.state) }.getOrNull()
 
+    // ---- D-38: items missing from a snapshot without deletion evidence ----
+
+    /** Item ids that were missing locally with no proof of deletion; resolve on next sync. */
+    suspend fun itemsAwaitingReconciliation(scope: OperationScope): Set<String> =
+        withContext(Dispatchers.IO) { readReconciliationSet(scope.accountId, scope.vaultId) }
+
+    /**
+     * The server says this item is deleted at [serverDeletedVersion]. This is
+     * authoritative evidence, so the deletion floor is recorded here.
+     */
+    suspend fun resolveReconciliationAsDeleted(
+        scope: OperationScope,
+        itemId: String,
+        serverDeletedVersion: Int,
+        epoch: Int = 0,
+    ) = withContext(Dispatchers.IO) {
+        require(serverDeletedVersion > 0) { "Server deletion version must be positive." }
+        mutex.withLock {
+            db.withTransaction {
+                db.vaultItemDao().deleteIfVersionAtMost(scope.accountId, scope.vaultId, itemId, serverDeletedVersion)
+                recordVersionState(scope.accountId, scope.vaultId, itemId, 0, serverDeletedVersion, epoch, clock())
+                removeFromReconciliation(scope.accountId, scope.vaultId, itemId)
+            }
+        }
+    }
+
+    private suspend fun readReconciliationSet(accountId: String, vaultId: String): MutableSet<String> {
+        val raw = db.syncMetadataDao()
+            .find(accountId, vaultId, LegacyMigrationMetadata.RECONCILIATION_REQUIRED_ITEM_IDS)
+            ?.value ?: return sortedSetOf<String>()
+        // Corrupt JSON throws, which fails the surrounding transaction closed.
+        val array = org.json.JSONArray(raw)
+        return (0 until array.length()).mapTo(sortedSetOf<String>()) { array.getString(it) }
+    }
+
+    private suspend fun writeReconciliationSet(accountId: String, vaultId: String, ids: Set<String>) {
+        val key = LegacyMigrationMetadata.RECONCILIATION_REQUIRED_ITEM_IDS
+        if (ids.isEmpty()) {
+            db.syncMetadataDao().delete(accountId, vaultId, key)
+        } else {
+            db.syncMetadataDao().upsert(
+                SyncMetadataEntity(
+                    accountId = accountId,
+                    vaultId = vaultId,
+                    metadataKey = key,
+                    value = org.json.JSONArray(ids.sorted()).toString(),
+                    updatedAt = clock(),
+                ),
+            )
+        }
+    }
+
+    /** Must be called inside a Room transaction. */
+    private suspend fun markReconciliationRequired(accountId: String, vaultId: String, itemIds: Collection<String>) {
+        if (itemIds.isEmpty()) return
+        val current = readReconciliationSet(accountId, vaultId)
+        if (current.addAll(itemIds)) writeReconciliationSet(accountId, vaultId, current)
+    }
+
+    /** Must be called inside a Room transaction. */
+    private suspend fun removeFromReconciliation(accountId: String, vaultId: String, itemId: String) {
+        val current = readReconciliationSet(accountId, vaultId)
+        if (current.remove(itemId)) writeReconciliationSet(accountId, vaultId, current)
+    }
+
+    /** CONFIRMED/RECONCILED deletion journal entries: authoritative deletion versions by item. */
+    private suspend fun confirmedJournalDeletions(scope: OperationScope): Map<String, Int> =
+        db.deletionOperationDao()
+            .forScope(scope.accountId, scope.vaultId)
+            .filter { op ->
+                val state = deletionStateOrNull(op)
+                (state == DeletionState.CONFIRMED || state == DeletionState.RECONCILED) &&
+                    (op.serverVersion ?: 0) > 0
+            }
+            .groupBy { it.itemId }
+            .mapValues { (_, ops) -> ops.maxOf { it.serverVersion ?: 0 } }
+
     /** Merge and persist the persistent per-item live/deleted version record (D-28). */
     private suspend fun recordVersionState(
         accountId: String,
@@ -832,21 +910,16 @@ class VaultRepository(
                 .filter { deletionStateOrNull(it) == null }
         }
 
-    private fun itemContentFingerprint(item: VaultItemEntity): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        digest.update(item.type.toByteArray(Charsets.UTF_8))
-        digest.update(0)
-        digest.update(item.ciphertext.toByteArray(Charsets.UTF_8))
-        digest.update(0)
-        digest.update(item.nonce.toByteArray(Charsets.UTF_8))
-        digest.update(0)
-        digest.update(item.format.toString().toByteArray(Charsets.UTF_8))
-        digest.update(0)
-        digest.update(item.folder.toByteArray(Charsets.UTF_8))
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    suspend fun upsertItem(item: VaultItemEntity, confirmedEpoch: Int = 0): ItemUpsertResult =
+    /**
+     * Apply an item from the server. Pass [vaultKey] so that an independently
+     * re-encrypted copy of the same content is recognised as identical
+     * (D-41); without a key only byte-identical copies count as identical.
+     */
+    suspend fun upsertItem(
+        item: VaultItemEntity,
+        confirmedEpoch: Int = 0,
+        vaultKey: ByteArray? = null,
+    ): ItemUpsertResult =
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 db.withTransaction {
@@ -871,7 +944,7 @@ class VaultRepository(
                         val decision = ItemVersionPolicy.decide(
                             localVersion = existing.version,
                             incomingVersion = item.version,
-                            sameContent = itemContentFingerprint(existing) == itemContentFingerprint(item),
+                            sameContent = ItemEquivalence.sameStoredContent(existing, item, vaultKey),
                         )
                         when (decision) {
                             ItemVersionDecision.APPLY_INCOMING -> {
@@ -907,6 +980,9 @@ class VaultRepository(
                                 ),
                             )
                         }
+                        // The server has shown us this item is live: it no longer
+                        // needs reconciliation (D-38).
+                        removeFromReconciliation(item.accountId, item.vaultId, item.itemId)
                     }
                     result
                 }
@@ -1523,19 +1599,48 @@ class VaultRepository(
                             )
                             faults.afterWriteBeforeCommit("legacy_migration_item")
                         }
-                        // Preserve legacy tombstones for items no longer in the cache (D-28).
+                        // D-38: an item missing from the cache is NOT assumed deleted.
+                        // Only authoritative evidence creates a deletion floor.
+                        val journalDeletions = confirmedJournalDeletions(scope)
+                        val needsReconciliation = mutableListOf<String>()
                         for ((itemId, recordedVersion) in snapshot.metadata.itemVersions) {
                             if (distinct.containsKey(itemId) || recordedVersion <= 0) continue
-                            recordVersionState(
-                                accountId = scope.accountId,
-                                vaultId = scope.vaultId,
-                                itemId = itemId,
-                                liveVersion = snapshot.metadata.itemLiveVersions[itemId] ?: 0,
-                                deletedVersion = recordedVersion,
-                                epoch = snapshot.metadata.vaultEpoch,
-                                now = now,
-                            )
+                            val knownFloor = db.itemVersionRecordDao()
+                                .find(scope.accountId, scope.vaultId, itemId)
+                                ?.highestDeletedVersion ?: 0
+                            if (knownFloor >= recordedVersion) continue // already settled
+                            when (
+                                val evidence = AbsentItemClassifier.classify(
+                                    itemId = itemId,
+                                    legacyRecordedVersions = snapshot.metadata.itemVersions,
+                                    legacyLiveVersions = snapshot.metadata.itemLiveVersions,
+                                    confirmedJournalDeletedVersion = journalDeletions[itemId],
+                                )
+                            ) {
+                                is AbsentItemEvidence.ConfirmedDeletion -> recordVersionState(
+                                    accountId = scope.accountId,
+                                    vaultId = scope.vaultId,
+                                    itemId = itemId,
+                                    liveVersion = evidence.lastLiveVersion,
+                                    deletedVersion = evidence.deletedVersion,
+                                    epoch = snapshot.metadata.vaultEpoch,
+                                    now = now,
+                                )
+                                is AbsentItemEvidence.ReconciliationRequired -> {
+                                    recordVersionState(
+                                        accountId = scope.accountId,
+                                        vaultId = scope.vaultId,
+                                        itemId = itemId,
+                                        liveVersion = evidence.lastKnownLiveVersion,
+                                        deletedVersion = 0,
+                                        epoch = snapshot.metadata.vaultEpoch,
+                                        now = now,
+                                    )
+                                    needsReconciliation += itemId
+                                }
+                            }
                         }
+                        markReconciliationRequired(scope.accountId, scope.vaultId, needsReconciliation)
                         verifyStoredItems(scope, vaultKey, distinct)?.let { detail ->
                             throw MigrationAbort(MigrationResult.VerificationFailed(detail))
                         }
@@ -1583,11 +1688,14 @@ class VaultRepository(
         scope: OperationScope,
         vaultKey: ByteArray,
         snapshot: LegacyVaultSnapshot,
-        sourceRevision: Long? = null,
+        ticket: LegacyVaultSource.CutoverTicket,
     ): CutoverResult {
         if (vaultKey.size != 32) {
             return CutoverResult.VerificationFailed("Vault key must be 32 bytes.")
         }
+        // D-40 / P1-37: cutover is only legal while the caller holds the
+        // application-wide cutover ticket, which keeps legacy writers out.
+        if (!LegacyVaultSource.isHeldBy(ticket)) return CutoverResult.CutoverNotHeld
         return withContext(Dispatchers.IO) {
             try {
                 mutex.withLock {
@@ -1692,11 +1800,8 @@ class VaultRepository(
                             if (existing == null) {
                                 db.vaultItemDao().upsert(entity)
                             } else {
-                                // Encryption nonces are random, so compare decrypted content,
-                                // not ciphertext fingerprints, when the version is equal.
-                                val sameContent = runCatching {
-                                    VaultItemCodec.decode(existing, vaultKey) == item
-                                }.getOrDefault(false)
+                                // Same equivalence rule as upsertItem (D-41).
+                                val sameContent = ItemEquivalence.sameAsItem(existing, item, vaultKey)
                                 val decision = ItemVersionPolicy.decide(
                                     localVersion = existing.version,
                                     incomingVersion = item.version,
@@ -1731,50 +1836,95 @@ class VaultRepository(
                             faults.afterWriteBeforeCommit("legacy_cutover_item")
                         }
 
+                        // D-38: items absent from the final legacy snapshot. Absence alone
+                        // is never treated as deletion; only authoritative evidence sets
+                        // a deletion floor. Everything else is removed from the live set
+                        // WITHOUT a floor and flagged, so the next server sync restores it.
                         var deletedCount = 0
-                        // Items present in Room but absent from the final legacy snapshot
-                        // were deleted while legacy storage was authoritative.
-                        for ((itemId, existing) in existingItems) {
-                            if (distinct.containsKey(itemId)) continue
-                            val record = existingVersions[itemId]
-                            val observed = maxOf(
-                                existing.version,
-                                snapshot.metadata.itemVersions[itemId] ?: 0,
-                                record?.highestLiveVersion ?: 0,
-                                record?.highestDeletedVersion ?: 0,
-                            )
-                            db.vaultItemDao().deleteIfVersionAtMost(
-                                scope.accountId,
-                                scope.vaultId,
-                                itemId,
-                                observed,
-                            )
-                            recordVersionState(
-                                accountId = scope.accountId,
-                                vaultId = scope.vaultId,
+                        val journalDeletions = confirmedJournalDeletions(scope)
+                        val needsReconciliation = mutableListOf<String>()
+                        val absentIds = LinkedHashSet<String>()
+                        existingItems.keys.filterTo(absentIds) { !distinct.containsKey(it) }
+                        snapshot.metadata.itemVersions
+                            .filter { (id, v) -> v > 0 && !distinct.containsKey(id) }
+                            .keys.toCollection(absentIds)
+                        for (itemId in absentIds) {
+                            val existing = existingItems[itemId]
+                            // Already settled: Room holds a deletion floor at or above
+                            // anything legacy recorded, and no live copy remains.
+                            val knownFloor = existingVersions[itemId]?.highestDeletedVersion ?: 0
+                            if (existing == null && knownFloor > 0 &&
+                                knownFloor >= (snapshot.metadata.itemVersions[itemId] ?: 0)
+                            ) {
+                                continue
+                            }
+                            val evidence = AbsentItemClassifier.classify(
                                 itemId = itemId,
-                                liveVersion = existing.version,
-                                deletedVersion = observed,
-                                epoch = snapshot.metadata.vaultEpoch,
-                                now = now,
+                                legacyRecordedVersions = snapshot.metadata.itemVersions,
+                                legacyLiveVersions = snapshot.metadata.itemLiveVersions,
+                                confirmedJournalDeletedVersion = journalDeletions[itemId],
+                                roomLiveVersion = maxOf(
+                                    existing?.version ?: 0,
+                                    existingVersions[itemId]?.highestLiveVersion ?: 0,
+                                ),
                             )
-                            deletedCount++
+                            when (evidence) {
+                                is AbsentItemEvidence.ConfirmedDeletion -> {
+                                    if (existing != null) {
+                                        db.vaultItemDao().deleteIfVersionAtMost(
+                                            scope.accountId,
+                                            scope.vaultId,
+                                            itemId,
+                                            evidence.deletedVersion,
+                                        )
+                                        deletedCount++
+                                    }
+                                    recordVersionState(
+                                        accountId = scope.accountId,
+                                        vaultId = scope.vaultId,
+                                        itemId = itemId,
+                                        liveVersion = evidence.lastLiveVersion,
+                                        deletedVersion = evidence.deletedVersion,
+                                        epoch = snapshot.metadata.vaultEpoch,
+                                        now = now,
+                                    )
+                                }
+                                is AbsentItemEvidence.ReconciliationRequired -> {
+                                    if (existing != null) {
+                                        db.vaultItemDao().deleteIfVersionAtMost(
+                                            scope.accountId,
+                                            scope.vaultId,
+                                            itemId,
+                                            existing.version,
+                                        )
+                                    }
+                                    recordVersionState(
+                                        accountId = scope.accountId,
+                                        vaultId = scope.vaultId,
+                                        itemId = itemId,
+                                        liveVersion = evidence.lastKnownLiveVersion,
+                                        deletedVersion = 0,
+                                        epoch = snapshot.metadata.vaultEpoch,
+                                        now = now,
+                                    )
+                                    needsReconciliation += itemId
+                                }
+                            }
                         }
-                        // Persist legacy tombstones for items absent from both stores.
-                        for ((itemId, recordedVersion) in snapshot.metadata.itemVersions) {
-                            if (distinct.containsKey(itemId) ||
-                                existingItems.containsKey(itemId) ||
-                                recordedVersion <= 0
-                            ) continue
-                            recordVersionState(
-                                accountId = scope.accountId,
-                                vaultId = scope.vaultId,
-                                itemId = itemId,
-                                liveVersion = snapshot.metadata.itemLiveVersions[itemId] ?: 0,
-                                deletedVersion = recordedVersion,
-                                epoch = snapshot.metadata.vaultEpoch,
-                                now = now,
-                            )
+                        markReconciliationRequired(scope.accountId, scope.vaultId, needsReconciliation)
+                        // Verify no floor was invented for an item without evidence.
+                        for (itemId in needsReconciliation) {
+                            val before = existingVersions[itemId]?.highestDeletedVersion ?: 0
+                            val after = db.itemVersionRecordDao()
+                                .find(scope.accountId, scope.vaultId, itemId)
+                                ?.highestDeletedVersion ?: 0
+                            if (after != before) {
+                                throw CutoverAbort(
+                                    CutoverResult.VerificationFailed(
+                                        "Deletion floor for $itemId changed without deletion evidence.",
+                                    ),
+                                )
+                            }
                         }
 
                         verifyStoredItems(scope, vaultKey, distinct)?.let { detail ->
@@ -1805,7 +1955,7 @@ class VaultRepository(
                         upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_VERSION, LegacyMigrationMetadata.CURRENT_VERSION, now)
                         upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_ITEM_COUNT, distinct.size.toString(), now)
                         upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_SNAPSHOT_DIGEST, digest, now)
-                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_SOURCE_REVISION, (sourceRevision ?: 0L).toString(), now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_SOURCE_REVISION, ticket.revision.toString(), now)
                         upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_VERIFIED, LegacyMigrationMetadata.CURRENT_VERSION, now)
                         db.syncMetadataDao().delete(
                             scope.accountId,
@@ -1813,7 +1963,10 @@ class VaultRepository(
                             LegacyMigrationMetadata.MIGRATION_PENDING_DIGEST,
                         )
                         faults.afterWriteBeforeCommit("legacy_cutover_metadata")
-                        checkSourceRevision(sourceRevision) { throw CutoverAbort(CutoverResult.SourceChanged) }
+                        // Legacy writers are frozen by the ticket, so the revision cannot
+                        // move between this check and the commit (D-40). This is a
+                        // belt-and-braces check, not the protection itself.
+                        if (!LegacyVaultSource.isHeldBy(ticket)) throw CutoverAbort(CutoverResult.SourceChanged)
                         // Authority flips only here, last, inside the verified transaction.
                         upsertMetadataRow(
                             scope,

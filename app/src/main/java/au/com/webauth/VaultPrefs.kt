@@ -251,7 +251,7 @@ class VaultPrefs(context: Context) {
 
     var vaultEpoch: Int
         get() = prefs.getInt(KEY_VAULT_EPOCH, 0)
-        set(value) = LegacyVaultSource.mutate {
+        set(value) = LegacyVaultSource.mutateAccountState {
             prefs.edit().putInt(KEY_VAULT_EPOCH, value).apply()
         }
 
@@ -283,7 +283,7 @@ class VaultPrefs(context: Context) {
     }
 
     fun clearPairing() {
-        LegacyVaultSource.mutate { prefs.edit().clear().apply() }
+        LegacyVaultSource.clear { prefs.edit().clear().apply() }
     }
 
     private fun encrypt(value: String): String {

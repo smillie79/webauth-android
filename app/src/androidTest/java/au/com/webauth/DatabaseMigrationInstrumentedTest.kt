@@ -7,6 +7,8 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import au.com.webauth.data.DeliveryAttemptEntity
 import au.com.webauth.data.ItemVersionRecordEntity
+import au.com.webauth.data.VaultItemEntity
+import au.com.webauth.data.VaultRepository
 import au.com.webauth.data.WebAuthDatabase
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -38,7 +40,7 @@ class DatabaseMigrationInstrumentedTest {
         context.deleteDatabase(dbName)
     }
 
-    private fun createVersion1Database() {
+    private fun createVersion1Database(vararg extraSql: String) {
         val file = context.getDatabasePath(dbName)
         file.parentFile?.mkdirs()
         val db = SQLiteDatabase.openOrCreateDatabase(file, null)
@@ -73,6 +75,7 @@ class DatabaseMigrationInstrumentedTest {
             db.execSQL(
                 "INSERT INTO `sync_metadata` VALUES ('acct','vault','meta-v1','kept',1000)",
             )
+            extraSql.forEach { db.execSQL(it) }
             db.version = 1
         } finally {
             db.close()
@@ -141,6 +144,73 @@ class DatabaseMigrationInstrumentedTest {
             }
         } finally {
             check.close()
+        }
+    }
+
+    private fun openMigrated(): WebAuthDatabase =
+        Room.databaseBuilder(context, WebAuthDatabase::class.java, dbName)
+            .addMigrations(WebAuthDatabase.MIGRATION_1_2)
+            .allowMainThreadQueries()
+            .build()
+
+    private fun serverItem(itemId: String, version: Int) = VaultItemEntity(
+        accountId = "acct",
+        vaultId = "vault",
+        itemId = itemId,
+        type = "login",
+        ciphertext = "c-$version",
+        nonce = "n-$version",
+        format = 2,
+        version = version,
+        folder = "Firm",
+        updatedAt = 2_000L,
+    )
+
+    /**
+     * P1-35 / D-39: the reviewer's check. A deletion confirmed at v5 in v1 must
+     * become a persistent version record, and must survive the journal entry
+     * being reconciled and removed.
+     */
+    @Test
+    fun confirmedV1DeletionSurvivesUpgradeAndReconciliation() = runBlocking {
+        createVersion1Database(
+            "UPDATE `deletion_operations` SET state = 'CONFIRMED', server_version = 5 WHERE operation_id = 'op-v1'",
+            "INSERT INTO `deletion_operations` VALUES ('op-gone','acct','vault','gone','login',7,'p','RECONCILED',9,NULL,NULL,1000,1000)",
+            "INSERT INTO `deletion_operations` VALUES ('op-open','acct','vault','open','login',2,'p','CONFLICT',3,NULL,NULL,1000,1000)",
+        )
+        val opened = openMigrated()
+        try {
+            val dao = opened.itemVersionRecordDao()
+            assertEquals(5, dao.find("acct", "vault", "item-v1")!!.highestDeletedVersion)
+            assertEquals(4, dao.find("acct", "vault", "item-v1")!!.highestLiveVersion)
+            assertEquals(9, dao.find("acct", "vault", "gone")!!.highestDeletedVersion)
+            // Unresolved conflicts are not turned into deletions.
+            assertEquals(null, dao.find("acct", "vault", "open"))
+            assertNotNull(opened.deletionOperationDao().find("op-open"))
+
+            // Journal entries reconciled and removed: history must remain.
+            opened.deletionOperationDao().delete("op-gone")
+            val repo = VaultRepository(opened, clock = { 3_000L })
+            assertEquals(VaultRepository.ItemUpsertResult.REJECTED_DELETED, repo.upsertItem(serverItem("gone", 9)))
+            assertEquals(VaultRepository.ItemUpsertResult.APPLIED, repo.upsertItem(serverItem("gone", 10)))
+        } finally {
+            opened.close()
+        }
+    }
+
+    /** P2-24: the v1 delivery recorded on the signing operation becomes attempt 1. */
+    @Test
+    fun existingDeliveryIsPreservedAsAttemptHistory() = runBlocking {
+        createVersion1Database()
+        val opened = openMigrated()
+        try {
+            val attempts = opened.deliveryAttemptDao().forOperation("sign-v1")
+            assertEquals(1, attempts.size)
+            assertEquals("delivery-1", attempts[0].deliveryId)
+            assertEquals(1, attempts[0].attemptNumber)
+            assertEquals("QUEUED", attempts[0].state)
+        } finally {
+            opened.close()
         }
     }
 }

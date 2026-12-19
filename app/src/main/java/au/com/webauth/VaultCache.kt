@@ -117,14 +117,14 @@ class VaultCache(context: Context) {
     fun hasStoredCache(): Boolean = prefs.contains(KEY_CACHE)
 
     fun clear() {
-        LegacyVaultSource.mutate { prefs.edit().clear().apply() }
+        LegacyVaultSource.clear { prefs.edit().clear().apply() }
     }
 
     /**
      * Durable cleanup with a verified result (D-36): returns true only when the
      * committed preferences no longer contain the legacy cache value.
      */
-    fun clearDurably(): Boolean = LegacyVaultSource.mutate {
+    fun clearDurably(): Boolean = LegacyVaultSource.clear {
         val committed = prefs.edit().clear().commit()
         committed && !prefs.contains(KEY_CACHE)
     }
