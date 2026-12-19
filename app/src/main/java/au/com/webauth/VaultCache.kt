@@ -99,6 +99,9 @@ class VaultCache(context: Context) {
         return items
     }
 
+    /** True when a legacy cache value exists, even if it is corrupt or empty. */
+    fun hasStoredCache(): Boolean = prefs.contains(KEY_CACHE)
+
     fun clear() {
         prefs.edit().clear().apply()
     }

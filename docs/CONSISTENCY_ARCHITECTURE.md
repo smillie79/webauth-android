@@ -98,6 +98,8 @@ Distinct user states for: network unavailable (offline banner), authentication e
 5. Kill during migration leaves old store intact; next start completes idempotently or continues legacy path (P1-12).
 6. Existing review/verification flows that cannot yet use Room remain on legacy path only behind repository adapter, tracked in `DEFECT-REGISTER.md`.
 
+**Implementation status (2026-12-19):** steps 1–3 and 5 are implemented in `data/LegacyVaultMigration.kt` and `VaultRepository.migrateLegacySnapshot()`: deterministic account/vault scope (vault id bound to the vault key), encrypted local item rows, deterministic metadata rows, decrypt-and-compare verification, `migration_verified` written last in the same transaction, idempotent re-run, and fail-closed duplicate/marker handling. `VaultFragment.refreshItems()` invokes the coordinator at sync startup. `retireLegacyCache()` is the separate retryable cleanup (P2-14) and is deliberately not called in production until reads/writes move to Room (step 4, part of D-22).
+
 ## Modules/files (target)
 
 - `data/db/` — Room database, entities, DAOs, migrations.

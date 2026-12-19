@@ -46,6 +46,9 @@ import au.com.webauth.VaultItem
 import au.com.webauth.VaultPrefs
 import au.com.webauth.VaultSession
 import au.com.webauth.VaultSyncPolicy
+import au.com.webauth.data.LegacyVaultMigrationCoordinator
+import au.com.webauth.data.MigrationCheck
+import au.com.webauth.data.VaultRepository
 import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -697,6 +700,7 @@ class VaultFragment : Fragment() {
         val cacheRevision = cacheGate.invalidate()
         syncJob = viewLifecycleOwner.lifecycleScope.launch {
             var cacheProblem: String? = null
+            var migrationNote: String? = null
             fun isStale(): Boolean =
                 !isAdded ||
                     !VaultSession.isCurrent(generation) ||
@@ -720,6 +724,30 @@ class VaultFragment : Fragment() {
                         statusView?.setTextColor(Palette.RED)
                         statusView?.text = cacheProblem
                     }
+                }
+                if (cacheProblem == null) {
+                    // Import the legacy encrypted cache into the transactional store
+                    // once per vault scope. The old cache stays untouched until the
+                    // verified marker exists; any failure leaves the legacy path in use.
+                    migrationNote = withContext(Dispatchers.IO) {
+                        try {
+                            val appContext = context.applicationContext
+                            val coordinator = LegacyVaultMigrationCoordinator(
+                                repository = VaultRepository.getInstance(appContext),
+                                cache = VaultCache(appContext),
+                                prefs = VaultPrefs(appContext),
+                            )
+                            when (coordinator.ensureMigrated(key)) {
+                                is MigrationCheck.Failed -> "Local consistency store migration pending"
+                                else -> null
+                            }
+                        } catch (exc: CancellationException) {
+                            throw exc
+                        } catch (_: Exception) {
+                            "Local consistency store migration pending"
+                        }
+                    }
+                    if (isStale()) return@launch
                 }
                 val remote = withContext(Dispatchers.IO) { VaultApi.listItems(token) }
                 if (isStale()) return@launch
@@ -892,6 +920,7 @@ class VaultFragment : Fragment() {
                     if (migrated > 0) append(" · migrated $migrated legacy")
                     if (migrationFailed > 0) append(" · $migrationFailed kept at v1")
                     if (badItemIds.isNotEmpty()) append(" · ${badItemIds.size} not verified")
+                    if (migrationNote != null) append(" · $migrationNote")
                     if (cacheProblem != null) append(" · local cache rebuilt")
                     if (cacheFailure != null) {
                         append(" · local cache not saved")
@@ -910,11 +939,17 @@ class VaultFragment : Fragment() {
                 }
                 if (allItems.isNotEmpty()) {
                     statusView?.setTextColor(Palette.MUTED)
-                    statusView?.text = "Offline · showing cached items"
+                    statusView?.text = if (migrationNote != null) {
+                        "$migrationNote · offline · showing cached items"
+                    } else {
+                        "Offline · showing cached items"
+                    }
                 } else {
                     statusView?.setTextColor(Palette.RED)
                     statusView?.text = if (cacheProblem != null) {
                         "$cacheProblem The server could not be reached: ${exc.message ?: "network error"}"
+                    } else if (migrationNote != null) {
+                        "$migrationNote: ${exc.message ?: "network error"}"
                     } else {
                         exc.message ?: "Could not sync the vault."
                     }

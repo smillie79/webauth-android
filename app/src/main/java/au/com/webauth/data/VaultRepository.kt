@@ -2,6 +2,7 @@ package au.com.webauth.data
 
 import android.content.Context
 import androidx.room.withTransaction
+import au.com.webauth.VaultItem
 import au.com.webauth.consistency.DeletionState
 import au.com.webauth.consistency.DeletionStateMachine
 import au.com.webauth.consistency.DeliveryState
@@ -86,6 +87,23 @@ class VaultRepository(
         data object DigestConflict : PublicationResult
         data class PersistenceFailed(val error: Throwable) : PublicationResult
     }
+
+    sealed interface MigrationResult {
+        data class Completed(val itemCount: Int) : MigrationResult
+        data object AlreadyMigrated : MigrationResult
+        data class InvalidSnapshot(val detail: String) : MigrationResult
+        data class VerificationFailed(val detail: String) : MigrationResult
+        data class PersistenceFailed(val error: Throwable) : MigrationResult
+    }
+
+    sealed interface LegacyCleanupResult {
+        data object Cleared : LegacyCleanupResult
+        data object NotVerified : LegacyCleanupResult
+        data class CleanupFailed(val error: Throwable) : LegacyCleanupResult
+    }
+
+    /** Aborts a migration transaction so writes roll back before reporting failure. */
+    private class MigrationAbort(val failure: MigrationResult) : Exception(failure.toString())
 
     /**
      * Record a deletion intent durably BEFORE submitting to the server. If this
@@ -957,6 +975,220 @@ class VaultRepository(
         withContext(Dispatchers.IO) {
             db.syncMetadataDao().find(scope.accountId, scope.vaultId, key)?.value
         }
+
+    /** True once the legacy cache has been imported and verified for this scope. */
+    suspend fun migrationVerified(scope: OperationScope): Boolean =
+        withContext(Dispatchers.IO) {
+            db.syncMetadataDao()
+                .find(scope.accountId, scope.vaultId, LegacyMigrationMetadata.MIGRATION_VERIFIED)
+                ?.value == LegacyMigrationMetadata.CURRENT_VERSION
+        }
+
+    /**
+     * Import the legacy encrypted cache and its preference metadata into Room in
+     * one transaction.
+     *
+     * Guarantees:
+     * - the legacy store is never modified here;
+     * - all item rows, metadata rows and the verified marker commit together or
+     *   not at all (a kill/failure rolls the transaction back);
+     * - every stored item is decrypted and compared with the legacy input before
+     *   the verified marker is written;
+     * - re-running after a verified commit is a no-op and cannot overwrite newer
+     *   local data;
+     * - an unrecognised marker fails closed rather than re-importing.
+     */
+    suspend fun migrateLegacySnapshot(
+        scope: OperationScope,
+        vaultKey: ByteArray,
+        snapshot: LegacyVaultSnapshot,
+    ): MigrationResult {
+        if (vaultKey.size != 32) {
+            return MigrationResult.InvalidSnapshot("Vault key must be 32 bytes.")
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                mutex.withLock {
+                    db.withTransaction {
+                        val marker = db.syncMetadataDao().find(
+                            scope.accountId,
+                            scope.vaultId,
+                            LegacyMigrationMetadata.MIGRATION_VERIFIED,
+                        )
+                        if (marker != null) {
+                            if (marker.value == LegacyMigrationMetadata.CURRENT_VERSION) {
+                                return@withTransaction MigrationResult.AlreadyMigrated
+                            }
+                            throw MigrationAbort(
+                                MigrationResult.VerificationFailed(
+                                    "Unrecognised migration marker '${marker.value}'.",
+                                ),
+                            )
+                        }
+
+                        val distinct = LinkedHashMap<String, VaultItem>()
+                        for (item in snapshot.items) {
+                            if (item.id.isBlank()) {
+                                throw MigrationAbort(
+                                    MigrationResult.InvalidSnapshot("Legacy item id is blank."),
+                                )
+                            }
+                            val previous = distinct.put(item.id, item)
+                            if (previous != null && previous != item) {
+                                throw MigrationAbort(
+                                    MigrationResult.VerificationFailed(
+                                        "Duplicate legacy item id ${item.id} with conflicting content.",
+                                    ),
+                                )
+                            }
+                        }
+
+                        val now = clock()
+                        for (item in distinct.values) {
+                            val (ciphertext, nonce) = VaultItemCodec.encrypt(item, vaultKey)
+                            db.vaultItemDao().upsert(
+                                VaultItemEntity(
+                                    accountId = scope.accountId,
+                                    vaultId = scope.vaultId,
+                                    itemId = item.id,
+                                    type = item.type,
+                                    ciphertext = ciphertext,
+                                    nonce = nonce,
+                                    format = VaultItemCodec.LOCAL_FORMAT,
+                                    version = item.version,
+                                    folder = item.folder,
+                                    updatedAt = now,
+                                ),
+                            )
+                            faults.afterWriteBeforeCommit("legacy_migration_item")
+                        }
+
+                        val stored = db.vaultItemDao().forScope(scope.accountId, scope.vaultId)
+                        if (stored.size != distinct.size) {
+                            throw MigrationAbort(
+                                MigrationResult.VerificationFailed(
+                                    "Expected ${distinct.size} migrated items but found ${stored.size}.",
+                                ),
+                            )
+                        }
+                        val seen = HashSet<String>(stored.size)
+                        for (entity in stored) {
+                            val expected = distinct[entity.itemId]
+                                ?: throw MigrationAbort(
+                                    MigrationResult.VerificationFailed(
+                                        "Migrated store contains unexpected item ${entity.itemId}.",
+                                    ),
+                                )
+                            if (!seen.add(entity.itemId)) {
+                                throw MigrationAbort(
+                                    MigrationResult.VerificationFailed(
+                                        "Migrated store contains duplicate item ${entity.itemId}.",
+                                    ),
+                                )
+                            }
+                            val decoded = try {
+                                VaultItemCodec.decode(entity, vaultKey)
+                            } catch (exc: Exception) {
+                                throw MigrationAbort(
+                                    MigrationResult.VerificationFailed(
+                                        "Migrated item ${entity.itemId} could not be verified: ${exc.message}",
+                                    ),
+                                )
+                            }
+                            if (decoded != expected) {
+                                throw MigrationAbort(
+                                    MigrationResult.VerificationFailed(
+                                        "Migrated item ${entity.itemId} does not match the legacy content.",
+                                    ),
+                                )
+                            }
+                        }
+
+                        val metadata = LegacyMetadataCodec.encodeMetadata(snapshot.metadata).toSortedMap()
+                        for ((key, value) in metadata) {
+                            db.syncMetadataDao().upsert(
+                                SyncMetadataEntity(
+                                    accountId = scope.accountId,
+                                    vaultId = scope.vaultId,
+                                    metadataKey = key,
+                                    value = value,
+                                    updatedAt = now,
+                                ),
+                            )
+                        }
+                        db.syncMetadataDao().upsert(
+                            SyncMetadataEntity(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                metadataKey = LegacyMigrationMetadata.MIGRATION_VERSION,
+                                value = LegacyMigrationMetadata.CURRENT_VERSION,
+                                updatedAt = now,
+                            ),
+                        )
+                        db.syncMetadataDao().upsert(
+                            SyncMetadataEntity(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                metadataKey = LegacyMigrationMetadata.MIGRATION_ITEM_COUNT,
+                                value = stored.size.toString(),
+                                updatedAt = now,
+                            ),
+                        )
+                        // Marker is written last; everything above commits with it.
+                        db.syncMetadataDao().upsert(
+                            SyncMetadataEntity(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                metadataKey = LegacyMigrationMetadata.MIGRATION_VERIFIED,
+                                value = LegacyMigrationMetadata.CURRENT_VERSION,
+                                updatedAt = now,
+                            ),
+                        )
+                        faults.afterWriteBeforeCommit("legacy_migration_metadata")
+                        faults.beforeCommit("legacy_migration")
+                        MigrationResult.Completed(stored.size)
+                    }
+                }
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (abort: MigrationAbort) {
+                abort.failure
+            } catch (exc: Exception) {
+                MigrationResult.PersistenceFailed(exc)
+            }
+        }
+    }
+
+    /** Decrypt the locally eligible (non-quarantined) items for this vault scope. */
+    suspend fun eligibleVaultItems(scope: OperationScope, vaultKey: ByteArray): List<VaultItem> =
+        eligibleLocalItems(scope).map { entity -> VaultItemCodec.decode(entity, vaultKey) }
+
+    /**
+     * Retire the old cache only after the migration marker is durable. Cleanup is
+     * separate and retryable: a cleanup failure never clears the marker and never
+     * affects the authoritative Room store.
+     */
+    suspend fun retireLegacyCache(
+        scope: OperationScope,
+        clearLegacy: () -> Unit,
+    ): LegacyCleanupResult = withContext(Dispatchers.IO) {
+        val verified = try {
+            migrationVerified(scope)
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (exc: Exception) {
+            return@withContext LegacyCleanupResult.CleanupFailed(exc)
+        }
+        if (!verified) return@withContext LegacyCleanupResult.NotVerified
+        try {
+            clearLegacy()
+            LegacyCleanupResult.Cleared
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (exc: Exception) {
+            LegacyCleanupResult.CleanupFailed(exc)
+        }
+    }
 
     /** Test/maintenance helper; production singleton keeps the database open. */
     suspend fun clearAllForTests() = withContext(Dispatchers.IO) {

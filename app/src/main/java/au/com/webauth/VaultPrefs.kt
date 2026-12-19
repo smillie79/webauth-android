@@ -154,6 +154,39 @@ class VaultPrefs(context: Context) {
         prefs.edit().putString(KEY_ITEM_FORMATS, obj.toString()).apply()
     }
 
+    /** Read-only snapshot of the per-item version floor map, for migration. */
+    fun itemVersions(): Map<String, Int> = readIntMap(KEY_ITEM_VERSIONS)
+
+    /** Read-only snapshot of the per-item live-version map, for migration. */
+    fun itemLiveVersions(): Map<String, Int> = readIntMap(KEY_ITEM_LIVE_VERSIONS)
+
+    /** Read-only snapshot of the per-item v2-format map, for migration. */
+    fun itemFormatsV2(): Map<String, Boolean> = try {
+        val obj = org.json.JSONObject(prefs.getString(KEY_ITEM_FORMATS, "{}") ?: "{}")
+        val out = LinkedHashMap<String, Boolean>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            out[key] = obj.optBoolean(key, false)
+        }
+        out.toSortedMap()
+    } catch (_: Exception) {
+        emptyMap()
+    }
+
+    private fun readIntMap(key: String): Map<String, Int> = try {
+        val obj = org.json.JSONObject(prefs.getString(key, "{}") ?: "{}")
+        val out = LinkedHashMap<String, Int>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val name = keys.next()
+            out[name] = obj.optInt(name, 0)
+        }
+        out.toSortedMap()
+    } catch (_: Exception) {
+        emptyMap()
+    }
+
 
     var vaultEpoch: Int
         get() = prefs.getInt(KEY_VAULT_EPOCH, 0)

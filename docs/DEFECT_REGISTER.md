@@ -23,12 +23,12 @@ Architecture frozen at v3 on 2026-12-19. Existing defects D-01 to D-14 are in `0
 
 | ID | Finding | Status |
 |---|---|---|
-| D-22 | Repository not yet wired throughout application: `VaultFragment`, `SecurityActivity`, `DocumentsActivity` signing/deletion flows, legacy cache migration, backend contracts, physical revision enforcement. | OPEN — next implementation order: migration + restart recovery, VaultFragment/SecurityActivity integration, signing/delivery coordination, verified backend contracts, real file publication/interrupted-download tests. |
-| D-23 | Recovery testing levels: repository reconstruction and file-backed Room close/reopen implemented; genuine unexpected OS process termination and end-to-end application failure tests outstanding. | IN_PROGRESS — `VaultRepositoryFilePersistenceTest` closes/reopens real file-backed Room DB; OS process kill, real file publication and backend failure tests remain open. |
+| D-22 | Repository not yet wired throughout application: `VaultFragment`, `SecurityActivity`, `DocumentsActivity` signing/deletion flows, backend contracts, physical revision enforcement. Legacy cache → Room migration is implemented and runs at sync startup (`LegacyVaultMigrationCoordinator` → `VaultRepository.migrateLegacySnapshot`, verified marker, restart-safe, idempotent; cleanup API separate). | OPEN — remaining next order: VaultFragment/SecurityActivity/DocumentsActivity reads/writes through Room (and then invoke legacy cleanup), signing/delivery coordination, verified backend contracts, real file publication/interrupted-download tests. |
+| D-23 | Recovery testing levels: repository reconstruction and file-backed Room close/reopen implemented; genuine unexpected OS process termination and end-to-end application failure tests outstanding. | IN_PROGRESS — `VaultRepositoryFilePersistenceTest` closes/reopens a real file-backed Room DB; migration interruption uses injected transaction-boundary faults with file-backed close/reopen retry (`LegacyVaultMigrationInstrumentedTest`, P1-12/P2-14); genuine OS process kill, real file publication and backend failure tests remain open. |
 
-## Current verification (after D-24 to D-27 + minor fixes)
+## Current verification (after legacy cache migration)
 
-- **84 JVM unit tests** pass; **33 Android instrumentation tests** pass on API 34 emulator.
+- **91 JVM unit tests** pass; **45 Android instrumentation tests** pass on API 34 emulator.
 - `lintDebug` passes; debug and signed release/AAB builds pass.
-- Combined coverage: **26.8% line / 20.5% branch** (up from 23.8% / 18.6%; still below component floors).
+- Combined coverage: **28.8% line / 21.9% branch** (up from 26.8% / 20.5%; still below component floors).
 - Production release remains **HOLD**; no tag or Play/site publication.
