@@ -47,7 +47,9 @@ This repository is the public source for the White Rabbit WebAuth Android client
 - **Legacy cache migration and storage authority**: deterministic account/vault scope (vault id bound to account + vault key), strict metadata results (Valid/Absent/Corrupt), transactional snapshot verification (`SNAPSHOT_VERIFIED`), changed-source `CUTOVER_PENDING`, final transactional cutover committing `ROOM_AUTHORITATIVE` last, `AwaitingInitialSync` for fresh installs, source-revision gate/retry, read-only legacy reader, and checked durable retirement (`LEGACY_RETIRED`) (P1-12, P1-28..P1-33, P2-14, P2-20..P2-22).
 - **D-28..D-37 review fixes**: persistent item deletion-version records (stale sync cannot resurrect deleted items), conflict resolution requiring an authoritative server result, historical delivery-ID reuse and unaddressed callbacks rejected, Room schema v2 with exported schema and explicit 1→2 migration.
 - **D-38..D-41 review fixes**: absence from a legacy snapshot never infers deletion (confirmed journal entries or authenticated legacy tombstones only; unexplained missing items are flagged for reconciliation); `MIGRATION_1_2` backfills deletion-version records and delivery attempt history with rollback-on-incomplete verification; exclusive cutover ticket freezes legacy writers, redirects them after Room authority and restores routing after restart; one decrypted-content equivalence rule for re-encrypted identical items.
-- 108 JVM unit tests and 64 Android instrumentation tests; combined coverage 35.5% line / 27.0% branch. D-15..D-21, D-24..D-27, D-28..D-37 and D-38..D-41 implementation-review defects fixed in repository/validation/tests (D-26 parser validation added; authoritative revision/digest pending backend); UI flow wiring, production cutover enablement, server contracts, genuine process-death and end-to-end P1 tests are still open.
+- **D-22 vault path and durable signing journal**: `VaultStore` routing from durable authority; `VaultFragment` sync commits bookkeeping, authenticated tombstones and items in one Room transaction, with journalled deletes reconciled on the next sync; edits recorded via `recordServerAcceptedItem`; rotation/account deletion clean up scopes; `DocumentsActivity` records a digest-bound `PREPARED` signing before upload, treats unknown outcomes as `RECONCILIATION_REQUIRED` (never auto-resubmitted), records delivery separately and confirms duplicate signing. Production cutover remains gated by `ROOM_CUTOVER_ENABLED` (default **false**), and the legacy cache is retired only after Room completes its own sync.
+- **D-23 genuine process-death tests**: debug-only `:crashvictim` process is killed with `Process.killProcess` while holding an open Room transaction (sync commit, deletion confirmation, signing completion); the test reopens the database, verifies no partial commit, and retries successfully. Release builds do not include the service.
+- 122 JVM unit tests and 87 Android instrumentation tests; combined coverage 37.8% line / 28.4% branch. D-15..D-21, D-24..D-27, D-28..D-37, D-38..D-41 and D-22/D-23 fixes are implemented and verified (D-26 parser validation added; authoritative revision/digest pending backend); document download revision guards, production cutover enablement after on-device verification, backend operation-ID/status contracts, cutover process-death and end-to-end UI tests are still open.
 
 See [CHANGELOG.md](CHANGELOG.md), [docs/CONSISTENCY_ARCHITECTURE.md](docs/CONSISTENCY_ARCHITECTURE.md), [docs/BACKEND_CONTRACTS.md](docs/BACKEND_CONTRACTS.md) and [docs/TESTING.md](docs/TESTING.md).
 
@@ -72,8 +74,8 @@ The server is the enforcement point for authentication, authorisation, rate limi
 ## What this repository contains
 
 - The native Android client: `app/src/main/`
-- JVM unit tests: `app/src/test/` (108 unit tests)
-- Android instrumentation tests: `app/src/androidTest/` (64 tests)
+- JVM unit tests: `app/src/test/` (122 unit tests)
+- Android instrumentation tests: `app/src/androidTest/` (87 tests)
 - Gradle build configuration, wrapper and ProGuard rules
 - `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` and `.gitignore`
 - Public brand image and screenshots under `docs/`

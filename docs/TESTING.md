@@ -16,9 +16,9 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-19)
 
-- **108 JVM unit tests** pass.
-- **64 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **Measured combined coverage:** 35.5% line, 27.0% branch, 36.6% instruction, 41.1% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
+- **122 JVM unit tests** pass.
+- **87 Android instrumentation tests** pass on an Android 14 API 34 emulator.
+- **Measured combined coverage:** 37.8% line, 28.4% branch, 38.5% instruction, 42.6% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
 
@@ -47,13 +47,13 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 
 ## Known gaps (not yet adequate)
 
-- No genuine OS process-death test yet: configuration-change recreation and a file-backed Room close/reopen recovery test are present, but the repository suite uses a live database object/in-memory tests and cannot close the P1 process-death requirement. Test descriptions in `DEFECT_REGISTER.md` are qualified accordingly.
+- Genuine OS process death is now covered by `D23ProcessDeathInstrumentedTest` for three Room commit points (sync commit, deletion confirmation, signing completion) using the debug-only `:crashvictim` process — a real `Process.killProcess` while the transaction is open. Still open: process death during the legacy cutover itself (needs a multi-process fixture), and end-to-end failure tests against a test backend.
 - No memory-pressure / low-RAM / large-file stress test on a constrained device or emulator.
 - No end-to-end network interruption, retry, timeout or server-integration tests against a test backend.
 - No instrumentation coverage for biometric prompt, camera/selfie capture, QR scanner or the full signing flow.
-- `VaultFragment` sync/decrypt/deletion and UI paths are not covered in instrumentation; its migration hook is exercised through the coordinator suite rather than the fragment, and reads/writes still use the legacy encrypted cache. The exclusive cutover (`performFinalCutover`) and post-restart routing (`restoreWriteRouting`) are implemented and tested at repository/coordinator level but are not yet invoked in production — do not enable the cutover until screen writes go through Room. Most of `DocumentsActivity` UI and sharing flows are untested.
+- `VaultFragment` sync/delete routing and `DocumentsActivity` signing journal are wired through `VaultStore`/`VaultRepository`, but their screen/UI paths are not covered directly in instrumentation — the Room and signing paths are tested at repository level (`D22RoomPathInstrumentedTest`, `D22SigningJournalInstrumentedTest`). The exclusive cutover and legacy retirement remain behind `ROOM_CUTOVER_ENABLED=false` pending on-device verification; no test exercises the real fragment UI sync/edit/delete flow end to end.
 - Broad exception handling remains in several legacy components and has not yet had a systematic failure-path audit.
-- `DocumentsActivity` remains large (~1,540 lines) and most network/UI flows are not yet wired to `VaultRepository`; backend contract implementation/verification, production wiring of the final cutover and legacy retirement after reads move to Room, and most end-to-end P1 process-death tests remain open.
+- `DocumentsActivity` remains large and most non-signing network/UI flows (document download revision guards, publication) are not yet wired to `VaultRepository`; backend contract implementation/verification (operation IDs for deletes/signs, signing status endpoint), enabling the production cutover after on-device verification, and remaining end-to-end P1 process-death tests remain open.
 - Coverage floors from the 1.13.3 specification (repository 90%, deletion journal 95%, atomic files 95%, signing coordinator 90%, error classification 95%, sync controller 90%, DocumentsActivity 60%, VaultFragment 70%, aggregate 35%) are not yet enforced.
 - No independent security audit; source publication is not an audit.
 - Client-side tests cannot establish server-side enforcement, rate limiting or operational security.
