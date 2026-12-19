@@ -28,6 +28,7 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import au.com.webauth.consistency.SigningInputPolicy
+import au.com.webauth.io.PdfRendererDocumentValidator
 import au.com.webauth.ui.Palette
 import au.com.webauth.ui.card
 import au.com.webauth.ui.contentColumn
@@ -969,7 +970,7 @@ class DocumentsActivity : AppCompatActivity() {
                 val file = withContext(Dispatchers.IO) {
                     val safeId = DocumentFileStore.safeComponent(shareId.ifBlank { shareToken }, "shared")
                     val target = fileStore.signedDocumentFile("received-$safeId.pdf")
-                    VaultApi.downloadSharedDocumentToFile(authToken, shareToken, target)
+                    VaultApi.downloadSharedDocumentToFile(authToken, shareToken, target, validator = { PdfRendererDocumentValidator.validate(it) })
                 }
                 shareStatusView.text = ""
                 val uri = androidx.core.content.FileProvider.getUriForFile(
@@ -1407,7 +1408,7 @@ class DocumentsActivity : AppCompatActivity() {
                     // only component, and the file stays inside signed-documents/.
                     val safeId = DocumentFileStore.safeComponent(doc.id, "document")
                     val target = fileStore.signedDocumentFile("$safeId.pdf")
-                    VaultApi.downloadDocumentToFile(token, doc.id, target)
+                    VaultApi.downloadDocumentToFile(token, doc.id, target, validator = { PdfRendererDocumentValidator.validate(it) })
                 }
                 val uri = androidx.core.content.FileProvider.getUriForFile(
                     this@DocumentsActivity,

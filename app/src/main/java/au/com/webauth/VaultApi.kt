@@ -667,6 +667,7 @@ object VaultApi {
         shareToken: String,
         target: File,
         maxBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
+        validator: (File) -> Unit = {},
     ): File {
         val body = JSONObject().put("token", shareToken)
         return downloadToFile(
@@ -677,6 +678,7 @@ object VaultApi {
             "application/json",
             target,
             maxBytes,
+            validator,
         )
     }
 
@@ -685,6 +687,7 @@ object VaultApi {
         docId: String,
         target: File,
         maxBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
+        validator: (File) -> Unit = {},
     ): File = downloadToFile(
         "GET",
         "/v1/documents/$docId/download",
@@ -693,6 +696,7 @@ object VaultApi {
         null,
         target,
         maxBytes,
+        validator,
     )
 
     fun verifyDocument(token: String, docId: String): JSONObject {
@@ -1139,6 +1143,7 @@ object VaultApi {
         contentType: String?,
         target: File,
         maxBytes: Long,
+        validator: (File) -> Unit = {},
     ): File {
         val connection = openAuthedConnection(
             method,
@@ -1175,6 +1180,7 @@ object VaultApi {
                                 DocumentValidation.requireSha256(temp, expectedDigest)
                             }
                             DocumentValidation.requirePdf(temp)
+                            validator(temp)
                         }
                     } catch (_: BoundedIo.TooLargeException) {
                         throw VaultApiException(code, "The download was larger than the allowed limit.")

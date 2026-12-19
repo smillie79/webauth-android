@@ -88,3 +88,21 @@ data class SyncMetadataEntity(
     @ColumnInfo(name = "value") val value: String,
     @ColumnInfo(name = "updated_at") val updatedAt: Long,
 )
+
+
+/** Immutable history of delivery attempts for a signing operation. */
+@Entity(
+    tableName = "delivery_attempts",
+    primaryKeys = ["operation_id", "delivery_id"],
+)
+data class DeliveryAttemptEntity(
+    @ColumnInfo(name = "operation_id") val operationId: String,
+    @ColumnInfo(name = "delivery_id") val deliveryId: String,
+    @ColumnInfo(name = "attempt_number") val attemptNumber: Int,
+    @ColumnInfo(name = "state") val state: String,
+    @ColumnInfo(name = "provider_message_id") val providerMessageId: String? = null,
+    @ColumnInfo(name = "reason_code") val reasonCode: String? = null,
+    @ColumnInfo(name = "reason_message") val reasonMessage: String? = null,
+    @ColumnInfo(name = "created_at") val createdAt: Long,
+    @ColumnInfo(name = "updated_at") val updatedAt: Long,
+)

@@ -7,6 +7,8 @@ import au.com.webauth.consistency.DeletionStateMachine
 import au.com.webauth.consistency.DeliveryState
 import au.com.webauth.consistency.DeliveryStateMachine
 import au.com.webauth.consistency.DocumentRevisionPolicy
+import au.com.webauth.consistency.ItemVersionDecision
+import au.com.webauth.consistency.ItemVersionPolicy
 import au.com.webauth.consistency.OperationScope
 import au.com.webauth.consistency.PublicationDecision
 import au.com.webauth.consistency.SigningState
@@ -16,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
 
 /**
  * Injected fault hooks used by tests to simulate process death / storage failure
@@ -67,6 +70,13 @@ class VaultRepository(
         REJECTED_REGRESSION,
         NOT_FOUND,
         PERSISTENCE_FAILED,
+    }
+
+    enum class ItemUpsertResult {
+        APPLIED,
+        IDEMPOTENT,
+        PRESERVED_LOCAL,
+        CONFLICT,
     }
 
     sealed interface PublicationResult {
@@ -130,14 +140,33 @@ class VaultRepository(
         }
     }
 
+    /**
+     * Generic setter restricted to intermediate states only. Terminal/transactional
+     * states must go through applyDeletionConfirmation(), rejectDeletionAndRestore(),
+     * completeDeletionReconciliation(), cancelDeletionBeforeSubmission() or
+     * applyAuthoritativeCancellation().
+     */
     suspend fun markDeletionState(
         operationId: String,
         target: DeletionState,
         serverVersion: Int? = null,
         reasonCode: String? = null,
         reasonMessage: String? = null,
-        authoritativeCancellation: Boolean = false,
     ): StateUpdateResult = withContext(Dispatchers.IO) {
+        val dedicated = setOf(
+            DeletionState.CONFIRMED,
+            DeletionState.REJECTED,
+            DeletionState.RECONCILED,
+            DeletionState.CANCELLED,
+        )
+        val intermediate = setOf(
+            DeletionState.SUBMITTED,
+            DeletionState.RECONCILIATION_REQUIRED,
+            DeletionState.CONFLICT,
+        )
+        if (target in dedicated || target !in intermediate) {
+            return@withContext StateUpdateResult.REJECTED_REGRESSION
+        }
         try {
             mutex.withLock {
                 db.withTransaction {
@@ -145,7 +174,7 @@ class VaultRepository(
                         ?: return@withTransaction StateUpdateResult.NOT_FOUND
                     val current = DeletionState.valueOf(existing.state)
                     if (current == target) return@withTransaction StateUpdateResult.UNCHANGED
-                    if (!DeletionStateMachine.canTransition(current, target, authoritativeCancellation)) {
+                    if (!DeletionStateMachine.canTransition(current, target)) {
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                     }
                     db.deletionOperationDao().upsert(
@@ -158,6 +187,81 @@ class VaultRepository(
                         ),
                     )
                     faults.beforeCommit("deletion_state")
+                    StateUpdateResult.UPDATED
+                }
+            }
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (exc: Exception) {
+            StateUpdateResult.PERSISTENCE_FAILED
+        }
+    }
+
+    /** Cancel a deletion that has not been submitted to the server yet. */
+    suspend fun cancelDeletionBeforeSubmission(
+        operationId: String,
+        reasonCode: String = "cancelled_before_submission",
+        reasonMessage: String? = null,
+    ): StateUpdateResult = withContext(Dispatchers.IO) {
+        try {
+            mutex.withLock {
+                db.withTransaction {
+                    val existing = db.deletionOperationDao().find(operationId)
+                        ?: return@withTransaction StateUpdateResult.NOT_FOUND
+                    val current = DeletionState.valueOf(existing.state)
+                    if (current == DeletionState.CANCELLED) return@withTransaction StateUpdateResult.UNCHANGED
+                    if (!DeletionStateMachine.canTransition(current, DeletionState.CANCELLED)) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    db.deletionOperationDao().upsert(
+                        existing.copy(
+                            state = DeletionState.CANCELLED.name,
+                            reasonCode = reasonCode,
+                            reasonMessage = reasonMessage ?: existing.reasonMessage,
+                            updatedAt = clock(),
+                        ),
+                    )
+                    faults.beforeCommit("deletion_cancel_pre_submit")
+                    StateUpdateResult.UPDATED
+                }
+            }
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (exc: Exception) {
+            StateUpdateResult.PERSISTENCE_FAILED
+        }
+    }
+
+    /** Authoritative server confirmation that a submitted deletion did not occur. */
+    suspend fun applyAuthoritativeCancellation(
+        operationId: String,
+        reasonCode: String = "authoritative_cancellation",
+        reasonMessage: String? = null,
+    ): StateUpdateResult = withContext(Dispatchers.IO) {
+        try {
+            mutex.withLock {
+                db.withTransaction {
+                    val existing = db.deletionOperationDao().find(operationId)
+                        ?: return@withTransaction StateUpdateResult.NOT_FOUND
+                    val current = DeletionState.valueOf(existing.state)
+                    if (current == DeletionState.CANCELLED) return@withTransaction StateUpdateResult.UNCHANGED
+                    if (!DeletionStateMachine.canTransition(
+                            current,
+                            DeletionState.CANCELLED,
+                            authoritativeCancellation = true,
+                        )
+                    ) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    db.deletionOperationDao().upsert(
+                        existing.copy(
+                            state = DeletionState.CANCELLED.name,
+                            reasonCode = reasonCode,
+                            reasonMessage = reasonMessage ?: existing.reasonMessage,
+                            updatedAt = clock(),
+                        ),
+                    )
+                    faults.beforeCommit("deletion_cancel_authoritative")
                     StateUpdateResult.UPDATED
                 }
             }
@@ -188,12 +292,35 @@ class VaultRepository(
                         existing.vaultId,
                         existing.itemId,
                     )
+                    if (current == DeletionState.CONFIRMED) {
+                        val storedVersion = existing.serverVersion
+                        if (storedVersion != null && storedVersion != serverVersion) {
+                            // Contradictory duplicate confirmation triggers reconciliation.
+                            db.deletionOperationDao().upsert(
+                                existing.copy(
+                                    state = DeletionState.RECONCILIATION_REQUIRED.name,
+                                    reasonCode = "conflicting_confirmation",
+                                    reasonMessage = "Duplicate confirmation version $serverVersion conflicts with stored confirmation version $storedVersion",
+                                    updatedAt = clock(),
+                                ),
+                            )
+                            faults.beforeCommit("deletion_conflicting_confirmation")
+                            return@withTransaction StateUpdateResult.UPDATED
+                        }
+                        if (localItem != null && localItem.version > serverVersion) {
+                            return@withTransaction StateUpdateResult.UNCHANGED
+                        }
+                        db.vaultItemDao().deleteIfVersionAtMost(
+                            existing.accountId,
+                            existing.vaultId,
+                            existing.itemId,
+                            serverVersion,
+                        )
+                        return@withTransaction StateUpdateResult.UNCHANGED
+                    }
                     if (localItem != null && localItem.version > serverVersion) {
                         // A newer authoritative item exists than this delayed confirmation.
                         // Preserve it and require reconciliation rather than deleting it.
-                        if (current == DeletionState.CONFIRMED) {
-                            return@withTransaction StateUpdateResult.UNCHANGED
-                        }
                         if (!DeletionStateMachine.canTransition(current, DeletionState.RECONCILIATION_REQUIRED)) {
                             return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                         }
@@ -208,15 +335,6 @@ class VaultRepository(
                         )
                         faults.beforeCommit("deletion_confirm_preserve_newer")
                         return@withTransaction StateUpdateResult.UPDATED
-                    }
-                    if (current == DeletionState.CONFIRMED) {
-                        db.vaultItemDao().deleteIfVersionAtMost(
-                            existing.accountId,
-                            existing.vaultId,
-                            existing.itemId,
-                            serverVersion,
-                        )
-                        return@withTransaction StateUpdateResult.UNCHANGED
                     }
                     if (!DeletionStateMachine.canTransition(current, DeletionState.CONFIRMED)) {
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
@@ -242,8 +360,6 @@ class VaultRepository(
             }
         } catch (exc: CancellationException) {
             throw exc
-        } catch (exc: CancellationException) {
-            throw exc
         } catch (exc: Exception) {
             StateUpdateResult.PERSISTENCE_FAILED
         }
@@ -265,23 +381,59 @@ class VaultRepository(
                     val existing = db.deletionOperationDao().find(operationId)
                         ?: return@withTransaction StateUpdateResult.NOT_FOUND
                     val current = DeletionState.valueOf(existing.state)
-                    if (current == DeletionState.REJECTED) return@withTransaction StateUpdateResult.UNCHANGED
-                    if (!DeletionStateMachine.canTransition(current, DeletionState.REJECTED)) {
+                    if (current == DeletionState.REJECTED || current == DeletionState.CONFLICT) {
+                        // Duplicate/conflicting rejection must not overwrite a newer local item.
+                        return@withTransaction StateUpdateResult.UNCHANGED
+                    }
+                    if (current != DeletionState.SUBMITTED && current != DeletionState.RECONCILIATION_REQUIRED) {
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                     }
+                    var targetState = DeletionState.REJECTED
+                    var finalReasonCode = reasonCode
+                    var finalReasonMessage = reasonMessage
                     if (authoritativeItem != null) {
                         require(authoritativeItem.accountId == existing.accountId &&
                             authoritativeItem.vaultId == existing.vaultId &&
                             authoritativeItem.itemId == existing.itemId) {
                             "Restored item does not match deletion scope"
                         }
-                        db.vaultItemDao().upsert(authoritativeItem)
+                        val localItem = db.vaultItemDao().find(
+                            existing.accountId,
+                            existing.vaultId,
+                            existing.itemId,
+                        )
+                        val decision = ItemVersionPolicy.decide(
+                            localVersion = localItem?.version,
+                            incomingVersion = authoritativeItem.version,
+                            sameContent = localItem != null && itemContentFingerprint(localItem) == itemContentFingerprint(authoritativeItem),
+                        )
+                        when (decision) {
+                            ItemVersionDecision.APPLY_INCOMING -> {
+                                db.vaultItemDao().upsert(authoritativeItem)
+                            }
+                            ItemVersionDecision.IDEMPOTENT -> {
+                                // Equal version and identical content: no write needed.
+                            }
+                            ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING -> {
+                                targetState = DeletionState.REJECTED
+                                finalReasonCode = "local_newer_version_preserved"
+                                finalReasonMessage = "Preserved local item version ${localItem!!.version}; rejection carried version ${authoritativeItem.version}"
+                            }
+                            ItemVersionDecision.CONFLICT_EQUAL_VERSION -> {
+                                targetState = DeletionState.CONFLICT
+                                finalReasonCode = "authoritative_content_conflict"
+                                finalReasonMessage = "Equal item version ${authoritativeItem.version} with different authoritative content"
+                            }
+                        }
+                    }
+                    if (!DeletionStateMachine.canTransition(current, targetState)) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                     }
                     db.deletionOperationDao().upsert(
                         existing.copy(
-                            state = DeletionState.REJECTED.name,
-                            reasonCode = reasonCode,
-                            reasonMessage = reasonMessage,
+                            state = targetState.name,
+                            reasonCode = finalReasonCode,
+                            reasonMessage = finalReasonMessage,
                             updatedAt = clock(),
                         ),
                     )
@@ -379,11 +531,44 @@ class VaultRepository(
                 .filter { deletionStateOrNull(it) == null }
         }
 
-    suspend fun upsertItem(item: VaultItemEntity) = withContext(Dispatchers.IO) {
+    private fun itemContentFingerprint(item: VaultItemEntity): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(item.type.toByteArray(Charsets.UTF_8))
+        digest.update(0)
+        digest.update(item.ciphertext.toByteArray(Charsets.UTF_8))
+        digest.update(0)
+        digest.update(item.nonce.toByteArray(Charsets.UTF_8))
+        digest.update(0)
+        digest.update(item.format.toString().toByteArray(Charsets.UTF_8))
+        digest.update(0)
+        digest.update(item.folder.toByteArray(Charsets.UTF_8))
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    suspend fun upsertItem(item: VaultItemEntity): ItemUpsertResult = withContext(Dispatchers.IO) {
         mutex.withLock {
             db.withTransaction {
-                db.vaultItemDao().upsert(item)
-                faults.beforeCommit("vault_item_upsert")
+                val existing = db.vaultItemDao().find(item.accountId, item.vaultId, item.itemId)
+                if (existing == null) {
+                    db.vaultItemDao().upsert(item)
+                    faults.beforeCommit("vault_item_upsert")
+                    return@withTransaction ItemUpsertResult.APPLIED
+                }
+                val decision = ItemVersionPolicy.decide(
+                    localVersion = existing.version,
+                    incomingVersion = item.version,
+                    sameContent = itemContentFingerprint(existing) == itemContentFingerprint(item),
+                )
+                when (decision) {
+                    ItemVersionDecision.APPLY_INCOMING -> {
+                        db.vaultItemDao().upsert(item)
+                        faults.beforeCommit("vault_item_upsert")
+                        ItemUpsertResult.APPLIED
+                    }
+                    ItemVersionDecision.IDEMPOTENT -> ItemUpsertResult.IDEMPOTENT
+                    ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING -> ItemUpsertResult.PRESERVED_LOCAL
+                    ItemVersionDecision.CONFLICT_EQUAL_VERSION -> ItemUpsertResult.CONFLICT
+                }
             }
         }
     }
@@ -509,11 +694,48 @@ class VaultRepository(
                 }
             } catch (exc: CancellationException) {
                 throw exc
-            } catch (exc: CancellationException) {
-                throw exc
             } catch (exc: Exception) {
                 StateUpdateResult.PERSISTENCE_FAILED
             }
+        }
+    }
+
+    private suspend fun recordDeliveryAttempt(
+        operationId: String,
+        deliveryId: String,
+        state: DeliveryState,
+        providerMessageId: String?,
+        reasonCode: String?,
+        reasonMessage: String?,
+        now: Long,
+    ) {
+        val dao = db.deliveryAttemptDao()
+        val existing = dao.find(operationId, deliveryId)
+        if (existing != null) {
+            dao.upsert(
+                existing.copy(
+                    state = state.name,
+                    providerMessageId = existing.providerMessageId ?: providerMessageId,
+                    reasonCode = reasonCode ?: existing.reasonCode,
+                    reasonMessage = reasonMessage ?: existing.reasonMessage,
+                    updatedAt = now,
+                ),
+            )
+        } else {
+            val attemptNumber = dao.maxAttemptNumber(operationId) + 1
+            dao.upsert(
+                DeliveryAttemptEntity(
+                    operationId = operationId,
+                    deliveryId = deliveryId,
+                    attemptNumber = attemptNumber,
+                    state = state.name,
+                    providerMessageId = providerMessageId,
+                    reasonCode = reasonCode,
+                    reasonMessage = reasonMessage,
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            )
         }
     }
 
@@ -536,11 +758,37 @@ class VaultRepository(
                         // Delivery cannot progress until signing has completed with a result.
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                     }
+                    // Established delivery identifiers are immutable for this attempt.
+                    if (existing.deliveryId != null && deliveryId != null && existing.deliveryId != deliveryId) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    val effectiveDeliveryId = existing.deliveryId ?: deliveryId
+                    if (target != DeliveryState.NOT_REQUESTED && effectiveDeliveryId.isNullOrBlank()) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    // Provider acceptance identifiers may be filled if missing, never replaced by a conflicting value.
+                    if (existing.providerMessageId != null && providerMessageId != null &&
+                        existing.providerMessageId != providerMessageId
+                    ) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    val effectiveProviderId = existing.providerMessageId ?: providerMessageId
+                    val now = clock()
                     if (current == target) {
-                        if (providerMessageId != null && existing.providerMessageId != providerMessageId) {
+                        if (existing.providerMessageId == null && providerMessageId != null) {
                             db.signingOperationDao().upsert(
-                                existing.copy(providerMessageId = providerMessageId, updatedAt = clock()),
+                                existing.copy(
+                                    providerMessageId = providerMessageId,
+                                    updatedAt = now,
+                                ),
                             )
+                            if (!effectiveDeliveryId.isNullOrBlank()) {
+                                recordDeliveryAttempt(
+                                    operationId, effectiveDeliveryId, target, providerMessageId,
+                                    reasonCode, reasonMessage, now,
+                                )
+                            }
+                            faults.beforeCommit("delivery_state_provider_id")
                             return@withTransaction StateUpdateResult.UPDATED
                         }
                         return@withTransaction StateUpdateResult.UNCHANGED
@@ -551,13 +799,19 @@ class VaultRepository(
                     db.signingOperationDao().upsert(
                         existing.copy(
                             deliveryState = target.name,
-                            deliveryId = deliveryId ?: existing.deliveryId,
-                            providerMessageId = providerMessageId ?: existing.providerMessageId,
+                            deliveryId = effectiveDeliveryId,
+                            providerMessageId = effectiveProviderId,
                             reasonCode = reasonCode ?: existing.reasonCode,
                             reasonMessage = reasonMessage ?: existing.reasonMessage,
-                            updatedAt = clock(),
+                            updatedAt = now,
                         ),
                     )
+                    if (!effectiveDeliveryId.isNullOrBlank()) {
+                        recordDeliveryAttempt(
+                            operationId, effectiveDeliveryId, target, effectiveProviderId,
+                            reasonCode, reasonMessage, now,
+                        )
+                    }
                     faults.beforeCommit("delivery_state")
                     StateUpdateResult.UPDATED
                 }
@@ -568,6 +822,66 @@ class VaultRepository(
             StateUpdateResult.PERSISTENCE_FAILED
         }
     }
+
+    /**
+     * A definitive delivery failure may be retried with a new delivery ID. The
+     * previous attempt remains in delivery_attempts; DELIVERY_UNKNOWN must be
+     * reconciled, not retried as a new attempt.
+     */
+    suspend fun startDeliveryRetry(operationId: String, newDeliveryId: String): StateUpdateResult {
+        if (newDeliveryId.isBlank()) return StateUpdateResult.REJECTED_REGRESSION
+        return withContext(Dispatchers.IO) {
+            try {
+                mutex.withLock {
+                    db.withTransaction {
+                        val existing = db.signingOperationDao().find(operationId)
+                            ?: return@withTransaction StateUpdateResult.NOT_FOUND
+                        if (existing.signingState != SigningState.SIGNED.name) {
+                            return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        }
+                        val currentDelivery = DeliveryState.valueOf(existing.deliveryState)
+                        if (currentDelivery != DeliveryState.FAILED) {
+                            return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        }
+                        if (existing.deliveryId == newDeliveryId) {
+                            return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        }
+                        val now = clock()
+                        db.signingOperationDao().upsert(
+                            existing.copy(
+                                deliveryState = DeliveryState.QUEUED.name,
+                                deliveryId = newDeliveryId,
+                                providerMessageId = null,
+                                reasonCode = null,
+                                reasonMessage = null,
+                                updatedAt = now,
+                            ),
+                        )
+                        recordDeliveryAttempt(
+                            operationId,
+                            newDeliveryId,
+                            DeliveryState.QUEUED,
+                            null,
+                            null,
+                            null,
+                            now,
+                        )
+                        faults.beforeCommit("delivery_retry")
+                        StateUpdateResult.UPDATED
+                    }
+                }
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (exc: Exception) {
+                StateUpdateResult.PERSISTENCE_FAILED
+            }
+        }
+    }
+
+    suspend fun deliveryAttempts(operationId: String): List<DeliveryAttemptEntity> =
+        withContext(Dispatchers.IO) {
+            db.deliveryAttemptDao().forOperation(operationId)
+        }
 
     suspend fun signingOperation(operationId: String): SigningOperationEntity? =
         withContext(Dispatchers.IO) { db.signingOperationDao().find(operationId) }

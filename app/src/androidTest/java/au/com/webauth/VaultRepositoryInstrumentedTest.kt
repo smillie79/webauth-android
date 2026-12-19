@@ -380,6 +380,7 @@ class VaultRepositoryInstrumentedTest {
         repo.recordDeletionIntent(scope, "op-cancel", "cancel-item", "login", 1, "payload-cancel")
         repo.markDeletionState("op-cancel", DeletionState.SUBMITTED)
 
+        // The generic setter cannot reach terminal/cancelled states.
         assertEquals(
             VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
             repo.markDeletionState("op-cancel", DeletionState.CANCELLED),
@@ -390,16 +391,253 @@ class VaultRepositoryInstrumentedTest {
         // Authoritative confirmation that the server did not delete the item allows cancellation.
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.markDeletionState("op-cancel", DeletionState.CANCELLED, authoritativeCancellation = true),
+            repo.applyAuthoritativeCancellation("op-cancel", reasonCode = "not_deleted", reasonMessage = "server confirmed not deleted"),
         )
-        assertEquals(DeletionState.CANCELLED.name, db.deletionOperationDao().find("op-cancel")!!.state)
+        val cancelled = db.deletionOperationDao().find("op-cancel")!!
+        assertEquals(DeletionState.CANCELLED.name, cancelled.state)
+        assertEquals("not_deleted", cancelled.reasonCode)
         assertTrue(repo.eligibleLocalItems(scope).any { it.itemId == "cancel-item" })
 
-        // Unconditional cancellation before submission remains allowed.
+        // Unconditional cancellation before submission remains allowed through its dedicated method.
         repo.recordDeletionIntent(scope, "op-pre-submit", "cancel-item", "login", 1, "payload-pre")
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.markDeletionState("op-pre-submit", DeletionState.CANCELLED),
+            repo.cancelDeletionBeforeSubmission("op-pre-submit"),
+        )
+        assertEquals(DeletionState.CANCELLED.name, db.deletionOperationDao().find("op-pre-submit")!!.state)
+    }
+
+    @Test
+    fun genericMarkDeletionStateCannotBypassTransactionalDeletionOrTerminalMethods() = runBlocking {
+        repo.upsertItem(item("d24-item"))
+        repo.recordDeletionIntent(scope, "op-d24", "d24-item", "login", 1, "payload-d24")
+        repo.markDeletionState("op-d24", DeletionState.SUBMITTED)
+
+        for (dedicated in listOf(
+            DeletionState.CONFIRMED,
+            DeletionState.REJECTED,
+            DeletionState.RECONCILED,
+            DeletionState.CANCELLED,
+        )) {
+            assertEquals(
+                "Generic setter must reject $dedicated",
+                VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+                repo.markDeletionState("op-d24", dedicated),
+            )
+        }
+        val op = db.deletionOperationDao().find("op-d24")!!
+        assertEquals(DeletionState.SUBMITTED.name, op.state)
+        assertNotNull(db.vaultItemDao().find(scope.accountId, scope.vaultId, "d24-item"))
+        assertTrue("d24-item" in repo.quarantinedItemIds(scope))
+    }
+
+    @Test
+    fun rejectedDeletionRestorationPreservesNewerLocalItem() = runBlocking {
+        repo.upsertItem(item("d25-older"))
+        repo.recordDeletionIntent(scope, "op-d25-older", "d25-older", "login", 10, "payload")
+        repo.markDeletionState("op-d25-older", DeletionState.SUBMITTED)
+        repo.upsertItem(item("d25-older", version = 12))
+
+        val staleRestore = item("d25-older", version = 11).copy(ciphertext = "cipher-stale")
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.rejectDeletionAndRestore("op-d25-older", staleRestore, "policy", "rejected"),
+        )
+        val kept = db.vaultItemDao().find(scope.accountId, scope.vaultId, "d25-older")!!
+        assertEquals(12, kept.version)
+        assertEquals("cipher-d25-older", kept.ciphertext)
+        val op = db.deletionOperationDao().find("op-d25-older")!!
+        assertEquals(DeletionState.REJECTED.name, op.state)
+        assertEquals("local_newer_version_preserved", op.reasonCode)
+        assertTrue(repo.eligibleLocalItems(scope).any { it.itemId == "d25-older" && it.version == 12 })
+    }
+
+    @Test
+    fun rejectedDeletionRestorationHandlesEqualAndNewerAuthoritativeVersions() = runBlocking {
+        // Equal version + identical content = idempotent success.
+        repo.upsertItem(item("d25-equal-same", version = 5))
+        repo.recordDeletionIntent(scope, "op-equal-same", "d25-equal-same", "login", 5, "payload")
+        repo.markDeletionState("op-equal-same", DeletionState.SUBMITTED)
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.rejectDeletionAndRestore("op-equal-same", item("d25-equal-same", version = 5), "policy", "rejected"),
+        )
+        assertEquals(DeletionState.REJECTED.name, db.deletionOperationDao().find("op-equal-same")!!.state)
+        assertEquals(5, db.vaultItemDao().find(scope.accountId, scope.vaultId, "d25-equal-same")!!.version)
+
+        // Equal version + different content = explicit conflict, local content preserved/quarantined.
+        repo.upsertItem(item("d25-equal-diff", version = 6))
+        repo.recordDeletionIntent(scope, "op-equal-diff", "d25-equal-diff", "login", 6, "payload")
+        repo.markDeletionState("op-equal-diff", DeletionState.SUBMITTED)
+        val conflictItem = item("d25-equal-diff", version = 6).copy(ciphertext = "different-content")
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.rejectDeletionAndRestore("op-equal-diff", conflictItem, "policy", "rejected"),
+        )
+        val conflictOp = db.deletionOperationDao().find("op-equal-diff")!!
+        assertEquals(DeletionState.CONFLICT.name, conflictOp.state)
+        assertEquals("authoritative_content_conflict", conflictOp.reasonCode)
+        val local = db.vaultItemDao().find(scope.accountId, scope.vaultId, "d25-equal-diff")!!
+        assertEquals("cipher-d25-equal-diff", local.ciphertext)
+        assertTrue("d25-equal-diff" in repo.quarantinedItemIds(scope))
+
+        // Newer authoritative version = apply authoritative update.
+        repo.upsertItem(item("d25-newer", version = 4))
+        repo.recordDeletionIntent(scope, "op-newer", "d25-newer", "login", 4, "payload")
+        repo.markDeletionState("op-newer", DeletionState.SUBMITTED)
+        val newer = item("d25-newer", version = 7).copy(ciphertext = "authoritative-v7")
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.rejectDeletionAndRestore("op-newer", newer, "policy", "rejected"),
+        )
+        val updated = db.vaultItemDao().find(scope.accountId, scope.vaultId, "d25-newer")!!
+        assertEquals(7, updated.version)
+        assertEquals("authoritative-v7", updated.ciphertext)
+        assertEquals(DeletionState.REJECTED.name, db.deletionOperationDao().find("op-newer")!!.state)
+    }
+
+    @Test
+    fun generalUpsertFollowsVersionOrderingPolicy() = runBlocking {
+        assertEquals(VaultRepository.ItemUpsertResult.APPLIED, repo.upsertItem(item("d25-upsert", version = 5)))
+        assertEquals(
+            VaultRepository.ItemUpsertResult.PRESERVED_LOCAL,
+            repo.upsertItem(item("d25-upsert", version = 4).copy(ciphertext = "older")),
+        )
+        assertEquals("cipher-d25-upsert", db.vaultItemDao().find(scope.accountId, scope.vaultId, "d25-upsert")!!.ciphertext)
+        assertEquals(
+            VaultRepository.ItemUpsertResult.IDEMPOTENT,
+            repo.upsertItem(item("d25-upsert", version = 5)),
+        )
+        assertEquals(
+            VaultRepository.ItemUpsertResult.CONFLICT,
+            repo.upsertItem(item("d25-upsert", version = 5).copy(ciphertext = "same-version-different")),
+        )
+        assertEquals("cipher-d25-upsert", db.vaultItemDao().find(scope.accountId, scope.vaultId, "d25-upsert")!!.ciphertext)
+        assertEquals(
+            VaultRepository.ItemUpsertResult.APPLIED,
+            repo.upsertItem(item("d25-upsert", version = 6).copy(ciphertext = "newer")),
+        )
+        assertEquals("newer", db.vaultItemDao().find(scope.accountId, scope.vaultId, "d25-upsert")!!.ciphertext)
+    }
+
+    @Test
+    fun contradictoryDuplicateDeletionConfirmationTriggersReconciliation() = runBlocking {
+        repo.upsertItem(item("d24-duplicate"))
+        repo.recordDeletionIntent(scope, "op-duplicate", "d24-duplicate", "login", 1, "payload")
+        repo.markDeletionState("op-duplicate", DeletionState.SUBMITTED)
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.applyDeletionConfirmation("op-duplicate", serverVersion = 5),
+        )
+        // Same version duplicate is idempotent.
+        assertEquals(
+            VaultRepository.StateUpdateResult.UNCHANGED,
+            repo.applyDeletionConfirmation("op-duplicate", serverVersion = 5),
+        )
+        // Insert a newer local item and send a contradictory version.
+        repo.upsertItem(item("d24-duplicate", version = 6))
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.applyDeletionConfirmation("op-duplicate", serverVersion = 7),
+        )
+        val op = db.deletionOperationDao().find("op-duplicate")!!
+        assertEquals(DeletionState.RECONCILIATION_REQUIRED.name, op.state)
+        assertEquals("conflicting_confirmation", op.reasonCode)
+        assertNotNull(db.vaultItemDao().find(scope.accountId, scope.vaultId, "d24-duplicate"))
+    }
+
+    @Test
+    fun deliveryIdentifiersAreImmutableAndRetriesKeepSeparateHistory() = runBlocking {
+        fun signing(op: String) = SigningOperationEntity(
+            operationId = op,
+            accountId = scope.accountId,
+            vaultId = scope.vaultId,
+            payloadHash = "payload-$op",
+            documentDigest = "doc-$op",
+            photoDigest = "photo-$op",
+            encryptedMetadata = "meta-$op",
+            signingState = SigningState.PREPARED.name,
+            deliveryState = DeliveryState.NOT_REQUESTED.name,
+            createdAt = 1_000L,
+            updatedAt = 1_000L,
+        )
+        assertEquals(VaultRepository.SigningCreateResult.Persisted, repo.createSigningOperation(signing("sign-d27")))
+        repo.updateSigningState("sign-d27", SigningState.PROCESSING)
+        repo.completeSigning("sign-d27", "doc-d27", "hash-d27", "https://verify.example/d27")
+
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-d27", DeliveryState.QUEUED, deliveryId = "delivery-1"),
+        )
+        assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateDeliveryState("sign-d27", DeliveryState.SENDING))
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-d27", DeliveryState.FAILED, reasonCode = "smtp_failed"),
+        )
+        // A definitive failure may retry with a new delivery ID; the old attempt is retained.
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.startDeliveryRetry("sign-d27", "delivery-2"),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.startDeliveryRetry("sign-d27", "delivery-2"),
+        )
+        assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateDeliveryState("sign-d27", DeliveryState.SENDING))
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-d27", DeliveryState.ACCEPTED, providerMessageId = "provider-2"),
+        )
+        // Established delivery/provider identifiers cannot be replaced.
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.updateDeliveryState("sign-d27", DeliveryState.ACCEPTED, providerMessageId = "provider-other"),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.updateDeliveryState("sign-d27", DeliveryState.ACCEPTED, deliveryId = "delivery-3"),
+        )
+        val op = repo.signingOperation("sign-d27")!!
+        assertEquals(SigningState.SIGNED.name, op.signingState)
+        assertEquals(DeliveryState.ACCEPTED.name, op.deliveryState)
+        assertEquals("delivery-2", op.deliveryId)
+        assertEquals("provider-2", op.providerMessageId)
+        val attempts = repo.deliveryAttempts("sign-d27")
+        assertEquals(2, attempts.size)
+        assertEquals("delivery-1", attempts[0].deliveryId)
+        assertEquals(DeliveryState.FAILED.name, attempts[0].state)
+        assertEquals("smtp_failed", attempts[0].reasonCode)
+        assertEquals("delivery-2", attempts[1].deliveryId)
+        assertEquals(DeliveryState.ACCEPTED.name, attempts[1].state)
+        assertEquals("provider-2", attempts[1].providerMessageId)
+
+        // Missing provider identifier can be populated later on the same accepted attempt.
+        assertEquals(VaultRepository.SigningCreateResult.Persisted, repo.createSigningOperation(signing("sign-d27b")))
+        repo.updateSigningState("sign-d27b", SigningState.PROCESSING)
+        repo.completeSigning("sign-d27b", "doc-b", "hash-b", "https://verify.example/b")
+        repo.updateDeliveryState("sign-d27b", DeliveryState.QUEUED, deliveryId = "delivery-b")
+        repo.updateDeliveryState("sign-d27b", DeliveryState.SENDING)
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-d27b", DeliveryState.DELIVERY_UNKNOWN),
+        )
+        // DELIVERY_UNKNOWN must be reconciled, not retried as a new attempt.
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.startDeliveryRetry("sign-d27b", "delivery-b2"),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED, providerMessageId = "provider-b"),
+        )
+        assertEquals("provider-b", repo.signingOperation("sign-d27b")!!.providerMessageId)
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED, providerMessageId = "provider-c"),
         )
     }
 

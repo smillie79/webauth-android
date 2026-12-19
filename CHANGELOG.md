@@ -21,7 +21,13 @@ Unreleased development branch (`release/1.13.3`). Google Play production and `we
   - D-19: cancellation after submission requires authoritative server confirmation; unknown outcomes remain quarantined.
   - D-20: offline eligible-item lookup is one Room transaction; unknown journal states fail closed and are exposed for recovery.
   - D-21: coroutine cancellation propagates from repository methods instead of being returned as persistence failure.
-- **Tests**: 83 JVM unit tests and 26 Android instrumentation tests pass (including Room repository transaction/state tests and a file-backed DB close/reopen recovery suite); measured combined coverage 23.8% line / 18.6% branch (up from 22.7% / 17.1%). In-memory component tests are qualified in `docs/TESTING.md`; genuine process-death/end-to-end failure tests remain open.
+- **Implementation-review fixes D-24 to D-27 and minor defects** (see `docs/DEFECT_REGISTER.md`):
+  - D-24: `markDeletionState()` restricted to intermediate states; dedicated transactional methods for CONFIRMED, REJECTED, RECONCILED and cancellation (`cancelDeletionBeforeSubmission`/`applyAuthoritativeCancellation`).
+  - D-25: `ItemVersionPolicy` ordering for rejection restore and general `upsertItem()`: newer applies, older preserves local and records reconciliation, equal identical idempotent, equal different explicit conflict.
+  - D-26: Added Android `PdfRendererDocumentValidator` (opens and renders first/last pages; failures preserve existing file) wired into managed document/shared downloads; authoritative revision/digest enforcement still pending backend contract.
+  - D-27: delivery IDs/provider message IDs immutable once established; missing provider ID may be filled; conflicting IDs rejected; added `delivery_attempts` history and `startDeliveryRetry()` (only after definitive FAILED, never DELIVERY_UNKNOWN).
+  - Removed duplicate `CancellationException` handlers; contradictory duplicate deletion confirmation now triggers `RECONCILIATION_REQUIRED` without deleting local item.
+- **Tests**: 84 JVM unit tests and 33 Android instrumentation tests pass (including Room repository transaction/state tests, file-backed close/reopen recovery, and PdfRenderer validation); measured combined coverage 26.8% line / 20.5% branch (up from 23.8% / 18.6%). In-memory/component tests are qualified in `docs/TESTING.md`; genuine process-death/end-to-end failure tests remain open.
 - `docs/CONSISTENCY_ARCHITECTURE.md` and `docs/BACKEND_CONTRACTS.md` added.
 
 ### Still open before 1.13.3 release

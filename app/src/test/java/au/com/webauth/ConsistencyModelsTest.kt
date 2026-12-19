@@ -5,6 +5,8 @@ import au.com.webauth.consistency.DeletionStateMachine
 import au.com.webauth.consistency.DeliveryState
 import au.com.webauth.consistency.DeliveryStateMachine
 import au.com.webauth.consistency.DocumentRevisionPolicy
+import au.com.webauth.consistency.ItemVersionDecision
+import au.com.webauth.consistency.ItemVersionPolicy
 import au.com.webauth.consistency.OperationIdempotency
 import au.com.webauth.consistency.OperationPayload
 import au.com.webauth.consistency.OperationRecoveryPolicy
@@ -128,6 +130,15 @@ class ConsistencyModelsTest {
         assertEquals(PublicationDecision.Publish, DocumentRevisionPolicy.decide(11, 12, "d11", "d12"))
         assertEquals(PublicationDecision.Idempotent, DocumentRevisionPolicy.decide(12, 12, "d12", "d12"))
         assertEquals(PublicationDecision.DigestConflict, DocumentRevisionPolicy.decide(12, 12, "d12", "other"))
+    }
+
+    @Test
+    fun itemVersionPolicyOrdersVersionsAndDetectsContentConflicts() {
+        assertEquals(ItemVersionDecision.APPLY_INCOMING, ItemVersionPolicy.decide(null, 1, false))
+        assertEquals(ItemVersionDecision.APPLY_INCOMING, ItemVersionPolicy.decide(10, 12, false))
+        assertEquals(ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING, ItemVersionPolicy.decide(12, 11, true))
+        assertEquals(ItemVersionDecision.IDEMPOTENT, ItemVersionPolicy.decide(12, 12, true))
+        assertEquals(ItemVersionDecision.CONFLICT_EQUAL_VERSION, ItemVersionPolicy.decide(12, 12, false))
     }
 
     @Test

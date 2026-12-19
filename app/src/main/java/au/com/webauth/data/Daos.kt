@@ -75,3 +75,19 @@ interface SyncMetadataDao {
     @Query("DELETE FROM sync_metadata WHERE account_id = :accountId AND vault_id = :vaultId AND metadata_key = :key")
     suspend fun delete(accountId: String, vaultId: String, key: String)
 }
+
+
+@Dao
+interface DeliveryAttemptDao {
+    @Query("SELECT * FROM delivery_attempts WHERE operation_id = :operationId ORDER BY attempt_number")
+    suspend fun forOperation(operationId: String): List<DeliveryAttemptEntity>
+
+    @Query("SELECT * FROM delivery_attempts WHERE operation_id = :operationId AND delivery_id = :deliveryId")
+    suspend fun find(operationId: String, deliveryId: String): DeliveryAttemptEntity?
+
+    @Query("SELECT COALESCE(MAX(attempt_number), 0) FROM delivery_attempts WHERE operation_id = :operationId")
+    suspend fun maxAttemptNumber(operationId: String): Int
+
+    @Upsert
+    suspend fun upsert(attempt: DeliveryAttemptEntity)
+}

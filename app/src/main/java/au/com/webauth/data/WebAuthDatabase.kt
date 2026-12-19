@@ -12,6 +12,7 @@ import androidx.room.RoomDatabase
         SigningOperationEntity::class,
         DocumentPublicationEntity::class,
         SyncMetadataEntity::class,
+        DeliveryAttemptEntity::class,
     ],
     version = 1,
     exportSchema = false,
@@ -22,6 +23,7 @@ abstract class WebAuthDatabase : RoomDatabase() {
     abstract fun signingOperationDao(): SigningOperationDao
     abstract fun documentPublicationDao(): DocumentPublicationDao
     abstract fun syncMetadataDao(): SyncMetadataDao
+    abstract fun deliveryAttemptDao(): DeliveryAttemptDao
 
     companion object {
         const val DATABASE_NAME = "webauth_consistency.db"

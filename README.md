@@ -44,7 +44,7 @@ This repository is the public source for the White Rabbit WebAuth Android client
 - Room transactional store and `VaultRepository` for encrypted item records, deletion operations, signing/delivery states, document publication revisions and sync metadata.
 - Operation payload binding (identical retry vs typed payload conflict); deletion intent-before-submit, transactional confirmation, rejection-restoration and reconciliation; separate monotonic signing and delivery states including `DELIVERY_UNKNOWN`; revision-guarded document publication.
 - `AtomicFiles` atomic replacement with no copy/delete fallback; mandatory signing selfie; transport error classification for oversized success/error responses.
-- 83 JVM unit tests and 26 Android instrumentation tests; combined coverage 23.8% line / 18.6% branch. D-15..D-21 implementation-review defects fixed in repository/validation/tests; flow wiring, server contracts, migration, genuine process-death and end-to-end P1 tests are still open.
+- 84 JVM unit tests and 33 Android instrumentation tests; combined coverage 26.8% line / 20.5% branch. D-15..D-21 and D-24..D-27 implementation-review defects fixed in repository/validation/tests (D-26 parser validation added; authoritative revision/digest pending backend); flow wiring, server contracts, migration, genuine process-death and end-to-end P1 tests are still open.
 
 See [CHANGELOG.md](CHANGELOG.md), [docs/CONSISTENCY_ARCHITECTURE.md](docs/CONSISTENCY_ARCHITECTURE.md), [docs/BACKEND_CONTRACTS.md](docs/BACKEND_CONTRACTS.md) and [docs/TESTING.md](docs/TESTING.md).
 
@@ -69,8 +69,8 @@ The server is the enforcement point for authentication, authorisation, rate limi
 ## What this repository contains
 
 - The native Android client: `app/src/main/`
-- JVM unit tests: `app/src/test/` (83 unit tests)
-- Android instrumentation tests: `app/src/androidTest/` (26 tests)
+- JVM unit tests: `app/src/test/` (84 unit tests)
+- Android instrumentation tests: `app/src/androidTest/` (33 tests)
 - Gradle build configuration, wrapper and ProGuard rules
 - `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` and `.gitignore`
 - Public brand image and screenshots under `docs/`

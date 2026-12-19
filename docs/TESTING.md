@@ -16,9 +16,9 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-19)
 
-- **83 JVM unit tests** pass.
-- **26 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **Measured combined coverage:** 23.8% line, 18.6% branch, 23.4% instruction, 31.9% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet.
+- **84 JVM unit tests** pass.
+- **33 Android instrumentation tests** pass on an Android 14 API 34 emulator.
+- **Measured combined coverage:** 26.8% line, 20.5% branch, 26.1% instruction, 33.8% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet.
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
 
@@ -37,6 +37,7 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 - 1.13.3 foundation: canonical operation payload binding, deletion state machine and Room transactions (intent/confirm/reject/reconcile/quarantine), separate monotonic signing/delivery states including DELIVERY_UNKNOWN, document revision publication guard, AtomicFiles interrupted/concurrent replacement and clock-jump cleanup, mandatory signing selfie policy, transport error classification for oversized success/error responses.
 - D-15..D-21 implementation-review fixes: download content validation before atomic move (non-empty/Content-Length/digest/PDF structure), version-aware deletion confirmation, transactional `completeSigning` result persistence, delivery gated on SIGNED, authoritative cancellation rules, single-transaction offline snapshot with unknown-state fail-closed recovery, cancellation propagation.
 - File-backed Room recovery suite (`VaultRepositoryFilePersistenceTest`): persist deletion/signing/delivery/publication operations, close DB, reopen from disk and recover outstanding operations.
+- D-24..D-27 fixes: generic deletion setter restricted to intermediate states; version-aware rejection restoration and general upsert; PdfRenderer structural validation in managed downloads; immutable delivery/provider IDs and delivery_attempts history/retry; duplicate handler/double-confirmation cleanup.
 
 ## Known gaps (not yet adequate)
 

@@ -224,3 +224,26 @@ object DocumentRevisionPolicy {
         else -> PublicationDecision.DigestConflict
     }
 }
+
+
+enum class ItemVersionDecision {
+    APPLY_INCOMING,
+    IDEMPOTENT,
+    PRESERVE_LOCAL_OLDER_INCOMING,
+    CONFLICT_EQUAL_VERSION,
+}
+
+/** Version ordering for restoring/upserting items so stale content never overwrites newer content. */
+object ItemVersionPolicy {
+    fun decide(
+        localVersion: Int?,
+        incomingVersion: Int,
+        sameContent: Boolean,
+    ): ItemVersionDecision = when {
+        localVersion == null -> ItemVersionDecision.APPLY_INCOMING
+        incomingVersion > localVersion -> ItemVersionDecision.APPLY_INCOMING
+        incomingVersion < localVersion -> ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING
+        sameContent -> ItemVersionDecision.IDEMPOTENT
+        else -> ItemVersionDecision.CONFLICT_EQUAL_VERSION
+    }
+}
