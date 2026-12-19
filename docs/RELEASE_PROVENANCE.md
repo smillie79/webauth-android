@@ -10,6 +10,10 @@
 
 The source for 1.13.2 is the reliability update recorded in [CHANGELOG.md](../CHANGELOG.md).
 
+- Build source commit: `073f229c154b75a051617d5b5067cdbc7929ebbf`
+- Follow-up CI/README commit on `main`: `57023bbcb9521d7bf29090daaac3ce4979ff452a` (does not change application source)
+- Initial 1.13.1 release tag: `v1.13.1` at `0967dd257df4cae4907362fd55eb12f1c434e292` (GitHub Release published)
+
 ## Signing identity
 
 The release APK and AAB are signed with the White Rabbit WebAuth release key. The signing certificate SHA-256 is:
