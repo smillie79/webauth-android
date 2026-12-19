@@ -2282,7 +2282,6 @@ class VaultRepository(
                         PublicationDecision.Superseded -> PublicationResult.Superseded
                         PublicationDecision.DigestConflict -> PublicationResult.DigestConflict
                         PublicationDecision.Publish -> {
-                            publishFile()
                             db.documentPublicationDao().upsert(
                                 DocumentPublicationEntity(
                                     accountId = scope.accountId,
@@ -2295,6 +2294,13 @@ class VaultRepository(
                                 ),
                             )
                             faults.beforeCommit("document_publish")
+                            // R-2: replace the file only after every database step
+                            // has succeeded, as the last action before commit. If a
+                            // database step fails, the file is untouched and the
+                            // record still matches it; replacing first could leave a
+                            // newer file under an older record, which a late older
+                            // download could then overwrite.
+                            publishFile()
                             PublicationResult.Published
                         }
                         PublicationDecision.Idempotent -> {

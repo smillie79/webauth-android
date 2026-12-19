@@ -101,6 +101,50 @@ class D22RoomPathInstrumentedTest {
         assertTrue(scope.accountId in PendingCleanupStore(context).accounts())
     }
 
+    /** R-2: a database failure during publication leaves the file and its record in step. */
+    @Test
+    fun d26PublishFailureBeforeCommitLeavesFileAndRecordConsistent() = runBlocking {
+        val dir = File(context.cacheDir, "d26f-${UUID.randomUUID()}").apply { mkdirs() }
+        try {
+            val finalFile = File(dir, "doc.pdf").apply { writeText("revision-3") }
+            assertEquals(
+                VaultRepository.PublicationResult.Published,
+                repo.publishDownloadedDocument(scope, "doc-f", 3, 3, "digest-3", finalFile.path) {
+                    finalFile.writeText("revision-3")
+                },
+            )
+            val failing = VaultRepository(
+                db,
+                faults = object : ConsistencyFaults {
+                    override fun beforeCommit(kind: String) {
+                        if (kind == "document_publish") throw IllegalStateException("injected commit failure")
+                    }
+                },
+            )
+            var publishCalls = 0
+            val result = failing.publishDownloadedDocument(scope, "doc-f", 5, 5, "digest-5", finalFile.path) {
+                publishCalls++
+                finalFile.writeText("revision-5")
+            }
+            assertTrue(result is VaultRepository.PublicationResult.PersistenceFailed)
+            assertEquals("file must not be replaced when the record cannot be saved", 0, publishCalls)
+            assertEquals("revision-3", finalFile.readText())
+            assertEquals(3, repo.publishedDocument(scope, "doc-f")!!.revision)
+            // The record still says revision 3, so a later revision-4 download
+            // publishes normally, moving file and record together.
+            assertEquals(
+                VaultRepository.PublicationResult.Published,
+                repo.publishDownloadedDocument(scope, "doc-f", 4, 4, "digest-4", finalFile.path) {
+                    finalFile.writeText("revision-4")
+                },
+            )
+            assertEquals("revision-4", finalFile.readText())
+            assertEquals(4, repo.publishedDocument(scope, "doc-f")!!.revision)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test
     fun d26PublishDownloadedDocumentIsRevisionGuarded() = runBlocking {
         val dir = File(context.cacheDir, "d26-${UUID.randomUUID()}").apply { mkdirs() }

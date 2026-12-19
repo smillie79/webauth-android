@@ -57,7 +57,14 @@ class VaultStore(
             // D-44: finish any cleanup a previous process could not complete before
             // picking a store or writing anything.
             retryPendingCleanups()
-            val scope = scopeFor(vaultKey) ?: return@withContext StorageMode.Legacy(null)
+            // R-1: without an account identity there is no scope; once legacy is
+            // retired, "legacy" is never a safe answer either.
+            val scope = scopeFor(vaultKey)
+                ?: if (LegacyVaultSource.isRetired()) {
+                    throw IllegalStateException("No account identity while legacy storage is retired; refusing to choose a store.")
+                } else {
+                    return@withContext StorageMode.Legacy(null)
+                }
             when (val authority = repository.authorityState(scope)) {
                 is AuthorityStateResult.Corrupt -> throw IllegalStateException(
                     "Vault storage authority is corrupt ('${authority.raw}'); refusing to choose a store.",
