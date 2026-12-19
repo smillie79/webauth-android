@@ -835,7 +835,7 @@ class VaultFragment : Fragment() {
                 val knownIds = books.knownItemIds()
                 val remoteIds = remote.map { it.id }.toSet()
                 val remoteLiveIds = remote.filterNot { it.deleted }.map { it.id }.toSet()
-                if (knownIds.isNotEmpty() && !knownIds.all { it in remoteIds }) {
+                if (VaultSyncPolicy.listingIsTruncated(knownIds, remoteIds)) {
                     truncationIssue = true
                 }
                 // A real deletion increments the version and, from 1.11.3, carries

@@ -25,4 +25,12 @@ object VaultSyncPolicy {
      * a fresh or re-paired device has no floor to detect a rolled-back server.
      */
     fun canAutoMigrate(knownItemIds: Set<String>): Boolean = knownItemIds.isNotEmpty()
+
+    /**
+     * A listing is truncated (or rolled back) when it omits any item this
+     * device already knows about, live or deleted. A device with no known ids
+     * (fresh or re-paired) cannot tell, so it never reports truncation.
+     */
+    fun listingIsTruncated(knownItemIds: Set<String>, listedItemIds: Set<String>): Boolean =
+        knownItemIds.isNotEmpty() && !knownItemIds.all { it in listedItemIds }
 }

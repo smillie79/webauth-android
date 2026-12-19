@@ -1186,11 +1186,12 @@ class DocumentsActivity : AppCompatActivity() {
                 }
             }
             try {
-                // D-22: with the vault unlocked, signing goes through the durable
-                // journal. Without a vault key there is no scope to record it in,
-                // so signing works exactly as before.
+                // D-22 / Q-7: signing goes through the durable journal, recorded
+                // against the account (not the vault key) so the duplicate-signing
+                // protection survives key rotation. Without an account identity
+                // there is nowhere to record it, so signing works as before.
                 val store = VaultStore(this@DocumentsActivity)
-                val scope = VaultSession.vaultKey?.let { store.scopeFor(it) }
+                val scope = store.signingScope()
                 if (scope == null) {
                     val result = withContext(Dispatchers.IO) { sendToServer() }
                     val delivered = result.optBoolean("emailed", false)

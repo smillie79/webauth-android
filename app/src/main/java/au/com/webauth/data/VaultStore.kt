@@ -35,6 +35,9 @@ class VaultStore(
 
     fun scopeFor(vaultKey: ByteArray): OperationScope? = VaultScopeIdentity.forVault(prefs().email, vaultKey)
 
+    /** Q-7: account-level scope for the signing journal (independent of the vault key). */
+    fun signingScope(): OperationScope? = VaultScopeIdentity.forSigning(prefs().email)
+
     /**
      * Decide the storage mode from durable state. If Room is authoritative,
      * legacy writes are switched off before returning (P1-38), so a screen can

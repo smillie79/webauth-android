@@ -16,11 +16,12 @@ android {
         versionCode 64
         versionName "1.13.3"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        // D-22: the production switch to Room. Off until the screens have been
-        // verified on the Room path; flip to true for a deliberate rollout.
-        // For an on-device trial only: ./gradlew installDebug -PwebauthRoomCutover=true
+        // D-22: the switch to Room storage. ON by default since the 14-step
+        // on-device trial passed (docs/QA_ROOM_CUTOVER-RESULTS.md, 2026-12-19).
+        // Kill switch for a single build: -PwebauthRoomCutover=false
+        // (stops new cutovers; devices already on Room stay on Room).
         buildConfigField "boolean", "ROOM_CUTOVER_ENABLED",
-            (project.findProperty("webauthRoomCutover") == "true" ? "true" : "false")
+            (project.findProperty("webauthRoomCutover") == "false" ? "false" : "true")
     }
 
     def ksPath = System.getenv("WEBAUTH_KEYSTORE")

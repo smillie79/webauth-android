@@ -25,4 +25,21 @@ class VaultSyncPolicyTest {
         assertFalse(VaultSyncPolicy.canAutoMigrate(emptySet()))
         assertTrue(VaultSyncPolicy.canAutoMigrate(setOf("item-1")))
     }
+
+    @Test
+    fun listingMissingAKnownItemIsTruncated() {
+        assertTrue(VaultSyncPolicy.listingIsTruncated(setOf("a", "b"), setOf("a")))
+    }
+
+    @Test
+    fun completeOrLargerListingIsNotTruncated() {
+        assertFalse(VaultSyncPolicy.listingIsTruncated(setOf("a", "b"), setOf("a", "b")))
+        assertFalse(VaultSyncPolicy.listingIsTruncated(setOf("a"), setOf("a", "b")))
+    }
+
+    @Test
+    fun deviceWithoutKnownItemsCannotDetectTruncation() {
+        assertFalse(VaultSyncPolicy.listingIsTruncated(emptySet(), emptySet()))
+        assertFalse(VaultSyncPolicy.listingIsTruncated(emptySet(), setOf("a")))
+    }
 }

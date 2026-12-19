@@ -3,6 +3,8 @@ package au.com.webauth
 import au.com.webauth.data.FileDigest
 import au.com.webauth.data.PriorSigning
 import au.com.webauth.data.SignResponse
+import au.com.webauth.data.VaultScopeIdentity
+import org.junit.Assert.assertNotEquals
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -77,5 +79,26 @@ class D22SigningJournalTest {
         assertTrue(PriorSigning("a", "PROCESSING", null, 1).definitelySigned)
         assertFalse(PriorSigning("a", "RECONCILIATION_REQUIRED", null, 1).definitelySigned)
         assertFalse(PriorSigning("a", "PREPARED", null, 1).definitelySigned)
+    }
+
+    // ---- Q-7: signing records belong to the account, not the vault key ----
+
+    @Test
+    fun signingScopeDoesNotDependOnTheVaultKey() {
+        val oldKey = ByteArray(32) { 1 }
+        val newKey = ByteArray(32) { 2 }
+        val signing = VaultScopeIdentity.forSigning("Ian@Example.com ")!!
+        assertEquals("ian@example.com", signing.accountId)
+        assertEquals(signing, VaultScopeIdentity.forSigning("ian@example.com"))
+        // Vault scopes change with the key; the signing scope never does.
+        assertNotEquals(VaultScopeIdentity.forVault("ian@example.com", oldKey), VaultScopeIdentity.forVault("ian@example.com", newKey))
+        assertNotEquals(signing.vaultId, VaultScopeIdentity.forVault("ian@example.com", oldKey)!!.vaultId)
+        assertNotEquals(signing.vaultId, VaultScopeIdentity.forVault("ian@example.com", newKey)!!.vaultId)
+    }
+
+    @Test
+    fun noAccountMeansNoSigningScope() {
+        assertNull(VaultScopeIdentity.forSigning(null))
+        assertNull(VaultScopeIdentity.forSigning("  "))
     }
 }

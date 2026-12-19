@@ -129,4 +129,18 @@ class D22SigningJournalInstrumentedTest {
         repo.signDocumentDurably(scope, doc, photo, "Deed.pdf", "") { fullResponse }
         assertTrue(repo.priorSignings(scope, "c".repeat(64)).isEmpty())
     }
+
+    /** Q-7: key rotation forgets the vault scope, never the account's signing history. */
+    @Test
+    fun signingHistorySurvivesKeyRotationButNotAccountDeletion() = runBlocking {
+        val signingScope = VaultScopeIdentity.forSigning("signing@example.test")!!
+        repo.signDocumentDurably(signingScope, doc, photo, "Deed.pdf", "") { throw IOException("reset") }
+        // Rotation forgets the old vault scope (any key) for the same account.
+        repo.forgetScope(VaultScopeIdentity.forVault("signing@example.test", vaultKey)!!)
+        repo.forgetScope(VaultScopeIdentity.forVault("signing@example.test", ByteArray(32) { 9 })!!)
+        assertEquals(1, repo.priorSignings(signingScope, doc).size)
+        // Account deletion removes it.
+        repo.forgetAccount(signingScope.accountId)
+        assertTrue(repo.priorSignings(signingScope, doc).isEmpty())
+    }
 }

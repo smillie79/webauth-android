@@ -7,11 +7,11 @@ account** (step 12 deletes the account). Record the result of every step.
 ## Setup
 
 ```sh
-# Baseline: the normal debug build (cutover off)
-./gradlew installDebug
+# Baseline: legacy storage only (cutover off for this install)
+./gradlew installDebug -PwebauthRoomCutover=false
 
-# Trial build: same code, cutover on, for this install only
-./gradlew installDebug -PwebauthRoomCutover=true
+# Trial build: the normal build (cutover is on by default since 2026-12-19)
+./gradlew installDebug
 ```
 
 ### Inspecting the local database

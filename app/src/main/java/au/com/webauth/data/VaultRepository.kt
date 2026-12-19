@@ -1316,8 +1316,11 @@ class VaultRepository(
 
     /**
      * Remove every Room record for a vault scope. Used after key rotation (the
-     * old key's scope is dead: its rows are encrypted with a retired key) and
-     * account deletion. Storage authority for the scope is removed with it.
+     * old key's scope is dead: its rows are encrypted with a retired key).
+     * Storage authority for the scope is removed with it. Signing records are
+     * account-scoped (Q-7, [VaultScopeIdentity.forSigning]) and are NOT touched
+     * here; the signing clears below only remove rows an earlier development
+     * build stored under a vault scope. [forgetAccount] removes everything.
      */
     suspend fun forgetScope(scope: OperationScope) = withContext(Dispatchers.IO) {
         mutex.withLock {

@@ -120,6 +120,20 @@ object VaultScopeIdentity {
         val vaultId = "vk1:" + digest.digest().joinToString("") { "%02x".format(it) }
         return OperationScope(account, vaultId)
     }
+
+    /** Fixed vault id for account-level records (cannot collide with "vk1:" ids). */
+    const val SIGNING_VAULT_ID = "signing:v1"
+
+    /**
+     * Q-7: scope for the signing journal. Signing belongs to the account (signed
+     * documents live on the server under the account), not to a vault key, so
+     * signing records survive key rotation and keep protecting against
+     * duplicate signatures. Removed only with the account (forgetAccount).
+     */
+    fun forSigning(email: String?): OperationScope? {
+        val account = email?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        return OperationScope(account, SIGNING_VAULT_ID)
+    }
 }
 
 object LegacyMigrationMetadata {
