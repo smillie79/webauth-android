@@ -40,6 +40,10 @@ class FcmService : FirebaseMessagingService() {
         const val CHANNEL_ID = "webauth_signin"
         private const val CHANNEL_NAME = "Sign-in approvals"
         private const val NOTIFICATION_BASE_ID = 4000
+        private const val PUSH_PREFS = "webauth_push"
+        private const val REGISTERED_TOKEN_PREFIX = "registered_token_"
+        private val registrationLock = Any()
+        private var inFlightToken: String? = null
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -57,7 +61,11 @@ class FcmService : FirebaseMessagingService() {
             }
         }
 
-        /** Called from MainActivity on launch/resume; heals a rotated FCM token. */
+        /**
+         * Called from MainActivity.onResume(); heals a rotated FCM token.
+         * Duplicate calls are filtered by [registerToken] using the last
+         * successfully registered token and the in-flight token.
+         */
         fun fetchAndRegister(context: Context) {
             try {
                 FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
@@ -71,14 +79,31 @@ class FcmService : FirebaseMessagingService() {
         private fun registerToken(context: Context, token: String) {
             if (token.isBlank()) return
             val prefs = VaultPrefs(context)
-            if (prefs.deviceId <= 0) return
+            val deviceId = prefs.deviceId
+            if (deviceId <= 0) return
             val deviceToken = prefs.deviceToken ?: return
-            VaultApi.setDeviceId(prefs.deviceId)
+            val pushPrefs = context.getSharedPreferences(PUSH_PREFS, Context.MODE_PRIVATE)
+            val key = REGISTERED_TOKEN_PREFIX + deviceId
+            synchronized(registrationLock) {
+                val lastRegistered = pushPrefs.getString(key, null)
+                if (!PushTokenPolicy.shouldRegister(token, lastRegistered, inFlightToken)) return
+                inFlightToken = token
+            }
+            VaultApi.setDeviceId(deviceId)
             Thread {
+                var registered = false
                 try {
                     VaultApi.registerPushToken(deviceToken, token)
+                    registered = true
                 } catch (_: Throwable) {
-                    // Retried on the next launch or token refresh.
+                    // Retried on the next resume or token refresh.
+                } finally {
+                    synchronized(registrationLock) {
+                        if (inFlightToken == token) {
+                            if (registered) pushPrefs.edit().putString(key, token).apply()
+                            inFlightToken = null
+                        }
+                    }
                 }
             }.start()
         }

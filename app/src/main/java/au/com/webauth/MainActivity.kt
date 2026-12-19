@@ -81,7 +81,6 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         VaultApi.setDeviceId(VaultPrefs(this).deviceId)
-        FcmService.fetchAndRegister(this)
         requestNotificationPermissionOnce()
         ProcessLifecycleOwner.get().lifecycle.addObserver(processObserver)
         VaultSession.addLockListener(vaultLockListener)

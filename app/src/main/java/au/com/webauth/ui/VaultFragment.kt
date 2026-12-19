@@ -36,6 +36,7 @@ import au.com.webauth.RecoverVaultActivity
 import au.com.webauth.RecoveryKitActivity
 import au.com.webauth.VaultApi
 import au.com.webauth.VaultApiException
+import au.com.webauth.VaultCachePolicy
 import au.com.webauth.VaultNetworkException
 import au.com.webauth.VaultCache
 import au.com.webauth.VaultCrypto
@@ -667,7 +668,8 @@ class VaultFragment : Fragment() {
 
         stateHost.removeAllViews()
         stateHost.addView(root)
-        allItems = VaultCache(context).load(VaultSession.vaultKey)
+        // Cache decryption runs on Dispatchers.IO inside refreshItems().
+        allItems = emptyList()
         filterItems()
         refreshItems()
     }
@@ -686,13 +688,17 @@ class VaultFragment : Fragment() {
         val operation = VaultSession.currentContext() ?: return
         val key = operation.vaultKey
         val generation = operation.generation
-        if (allItems.isEmpty()) {
-            allItems = VaultCache(context).load(key)
-            filterItems()
-        }
         syncJob?.cancel()
         syncJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
+                if (allItems.isEmpty()) {
+                    val cached = withContext(Dispatchers.IO) { VaultCache(context).load(key) }
+                    if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
+                    if (allItems.isEmpty()) {
+                        allItems = cached
+                        filterItems()
+                    }
+                }
                 val remote = withContext(Dispatchers.IO) { VaultApi.listItems(token) }
                 var truncationIssue = false
                 var tombstoneIssue = false
@@ -829,7 +835,8 @@ class VaultFragment : Fragment() {
                     migratedItems
                 } else {
                     val byId = migratedItems.associateBy { it.id }.toMutableMap()
-                    for (item in VaultCache(context).load(key)) {
+                    val cachedItems = withContext(Dispatchers.IO) { VaultCache(context).load(key) }
+                    for (item in cachedItems) {
                         if (item.id in badItemIds) byId[item.id] = item
                     }
                     byId.values.toList()
@@ -837,7 +844,9 @@ class VaultFragment : Fragment() {
                 prefs.noteKnownItemIds(remoteLiveIds)
                 allItems = visibleItems
                 if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
-                VaultCache(context).save(visibleItems, key)
+                withContext(Dispatchers.IO) {
+                    if (VaultSession.isCurrent(generation)) VaultCache(context).save(visibleItems, key)
+                }
                 if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
                 filterItems()
                 statusView?.setTextColor(Palette.MUTED)
@@ -907,25 +916,49 @@ class VaultFragment : Fragment() {
 
     private fun deleteItem(item: VaultItem) {
         val token = prefs.deviceToken ?: return
-        val context = VaultSession.currentContext() ?: return
+        val operation = VaultSession.currentContext() ?: return
+        val appContext = requireContext().applicationContext
         viewLifecycleOwner.lifecycleScope.launch {
             try {
+                // Stop any in-flight sync from overwriting the cache with a stale list.
+                syncJob?.cancel()
+                syncJob = null
                 val newVersion = withContext(Dispatchers.IO) {
-                    check(VaultSession.isCurrent(context.generation)) { "Vault locked." }
+                    check(VaultSession.isCurrent(operation.generation)) { "Vault locked." }
                     VaultApi.deleteItem(
                         token,
                         item.id,
                         item.type,
                         item.version,
-                        context.vaultKey,
-                        context.epoch,
+                        operation.vaultKey,
+                        operation.epoch,
                     )
                 }
+                if (!isAdded || !VaultSession.isCurrent(operation.generation)) return@launch
                 prefs.noteItemVersion(item.id, newVersion)
-                allItems = allItems.filterNot { it.id == item.id }
+                val remaining = VaultCachePolicy.withoutItem(allItems, item.id)
+                allItems = remaining
                 filterItems()
+                // Persist the confirmed delete immediately so a failed or offline
+                // refresh cannot resurrect the entry from the stale cache.
+                val cacheSaved = withContext(Dispatchers.IO) {
+                    if (!VaultSession.isCurrent(operation.generation)) {
+                        false
+                    } else {
+                        runCatching {
+                            VaultCache(appContext).save(remaining, operation.vaultKey)
+                            true
+                        }.getOrDefault(false)
+                    }
+                }
+                if (!isAdded || !VaultSession.isCurrent(operation.generation)) return@launch
+                if (!cacheSaved) {
+                    statusView?.setTextColor(Palette.RED)
+                    statusView?.text = "Deleted on the server, but the local cache could not be updated."
+                }
                 refreshItems()
             } catch (exc: Exception) {
+                if (!isAdded) return@launch
                 android.widget.Toast.makeText(requireContext(), exc.message ?: "Delete failed", android.widget.Toast.LENGTH_LONG).show()
             }
         }

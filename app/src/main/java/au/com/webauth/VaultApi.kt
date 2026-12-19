@@ -2,10 +2,8 @@ package au.com.webauth
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -957,8 +955,8 @@ object VaultApi {
             }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val text = stream?.let {
-                BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).use { reader -> reader.readText() }
+            val text = stream?.use { input ->
+                String(BoundedIo.readBytes(input, BoundedIo.MAX_JSON_BYTES), StandardCharsets.UTF_8)
             }.orEmpty()
             val json = if (text.isBlank()) JSONObject() else runCatching { JSONObject(text) }.getOrNull()
             if (json == null) {
@@ -989,6 +987,7 @@ object VaultApi {
         token: String?,
         bodyBytes: ByteArray?,
         contentType: String?,
+        maxResponseBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
     ): RawResponse {
         val auth = deviceAuth
         val connection = (URL(BASE_URL + path).openConnection() as HttpURLConnection).apply {
@@ -1033,7 +1032,13 @@ object VaultApi {
             if (bodyBytes != null) connection.outputStream.use { it.write(bodyBytes) }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val data = stream?.readBytes() ?: ByteArray(0)
+            val data = stream?.use { input ->
+                try {
+                    BoundedIo.readBytes(input, maxResponseBytes)
+                } catch (_: BoundedIo.TooLargeException) {
+                    throw VaultApiException(code, "The server response was larger than the allowed limit.")
+                }
+            } ?: ByteArray(0)
             if (code !in 200..299) {
                 val detail = runCatching {
                     JSONObject(String(data, StandardCharsets.UTF_8)).opt("detail")
