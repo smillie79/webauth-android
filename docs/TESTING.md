@@ -16,9 +16,9 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-19)
 
-- **127 JVM unit tests** pass.
+- **135 JVM unit tests** pass.
 - **89 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **Measured combined coverage:** 38.0% line, 28.7% branch, 38.7% instruction, 42.8% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
+- **Measured combined coverage:** 38.4% line, 28.8% branch, 39.0% instruction, 43.3% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
 
@@ -46,16 +46,17 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 - D-23 genuine process death: `D23ProcessDeathInstrumentedTest` kills the debug-only `:crashvictim` process with `Process.killProcess` while it holds an open Room transaction (sync commit, deletion confirmation, signing completion), then verifies no partial commit and a successful retry. Requires a debug build on a device/emulator.
 
 - D-23 round 5c: process kill during the first legacy import and during the final cutover (legacy remains the single authority; retry completes); `InterruptedDownloadTest` drops real HTTP transfers (fixed-length and chunked) mid-body and checks the previous document survives with no temp file. Manual cutover trial: `docs/QA_ROOM_CUTOVER.md` (`./gradlew installDebug -PwebauthRoomCutover=true`).
+- QA trial round 6: `UnlockFlowPolicyTest` (8) covers live-session, stale-epoch, offline and unlock-result decisions; `D22RoomPathInstrumentedTest.forgettingScopeOrAccountRemovesLocalVaultData` now seeds signing operations, delivery attempts and document publications and verifies scope/account cleanup removes them. Manual 14-step on-device trial completed with fixes (results: `docs/QA_ROOM_CUTOVER-RESULTS.md`).
 
 ## Known gaps (not yet adequate)
 
-- Genuine OS process death is now covered by `D23ProcessDeathInstrumentedTest` at five commit points (sync commit, deletion confirmation, signing completion, legacy import and final cutover) using the debug-only `:crashvictim` process — a real `Process.killProcess` while a transaction or migration is in flight, followed by reopen and retry. Still open: end-to-end failure tests against a real test backend, and the manual on-device trial (`docs/QA_ROOM_CUTOVER.md`) which is the gate for enabling `ROOM_CUTOVER_ENABLED` by default.
+- Genuine OS process death is now covered by `D23ProcessDeathInstrumentedTest` at five commit points (sync commit, deletion confirmation, signing completion, legacy import and final cutover) using the debug-only `:crashvictim` process — a real `Process.killProcess` while a transaction or migration is in flight, followed by reopen and retry. The 14-step manual on-device trial (`docs/QA_ROOM_CUTOVER.md`, results in `docs/QA_ROOM_CUTOVER-RESULTS.md`) passed on 2026-12-19 after the Q-1..Q-6 and server fixes. Still open: end-to-end failure tests against a real test backend.
 - No memory-pressure / low-RAM / large-file stress test on a constrained device or emulator.
 - No end-to-end network interruption, retry, timeout or server-integration tests against a test backend.
 - No instrumentation coverage for biometric prompt, camera/selfie capture, QR scanner or the full signing flow.
-- `VaultFragment` sync/delete routing and `DocumentsActivity` signing journal are wired through `VaultStore`/`VaultRepository`, but their screen/UI paths are not covered directly in instrumentation — the Room and signing paths are tested at repository level (`D22RoomPathInstrumentedTest`, `D22SigningJournalInstrumentedTest`). The exclusive cutover and legacy retirement remain behind `ROOM_CUTOVER_ENABLED=false` pending on-device verification; no test exercises the real fragment UI sync/edit/delete flow end to end.
+- `VaultFragment` sync/delete routing and `DocumentsActivity` signing journal are wired through `VaultStore`/`VaultRepository`; the manual on-device trial exercised the screen flows end to end, but their screen/UI paths are not covered directly in automated instrumentation — the Room and signing paths are tested at repository level (`D22RoomPathInstrumentedTest`, `D22SigningJournalInstrumentedTest`). The exclusive cutover and legacy retirement remain behind `ROOM_CUTOVER_ENABLED=false` pending the separate decision to enable the default.
 - Broad exception handling remains in several legacy components and has not yet had a systematic failure-path audit.
-- `DocumentsActivity` remains large and most non-signing network/UI flows (document download revision guards, publication) are not yet wired to `VaultRepository`; backend contract implementation/verification (operation IDs for deletes/signs, signing status endpoint), enabling the production cutover after on-device verification, and remaining end-to-end P1 process-death tests remain open.
+- `DocumentsActivity` remains large and most non-signing network/UI flows (document download revision guards, publication) are not yet wired to `VaultRepository`; backend contract implementation/verification (operation IDs for deletes/signs, signing status endpoint), enabling the production cutover by default, and remaining end-to-end P1 process-death tests remain open.
 - Coverage floors from the 1.13.3 specification (repository 90%, deletion journal 95%, atomic files 95%, signing coordinator 90%, error classification 95%, sync controller 90%, DocumentsActivity 60%, VaultFragment 70%, aggregate 35%) are not yet enforced.
 - No independent security audit; source publication is not an audit.
 - Client-side tests cannot establish server-side enforcement, rate limiting or operational security.
