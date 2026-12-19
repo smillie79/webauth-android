@@ -375,6 +375,9 @@ class LegacyVaultMigrationInstrumentedTest {
         val finalMetadata = LegacyVaultMetadata(
             knownItemIds = setOf("item-1", "item-3"),
             itemVersions = mapOf("item-1" to 5, "item-2" to 8, "item-3" to 1),
+            // D-38: legacy's own live-version record (item-2 was live at v7)
+            // is what makes the recorded v8 an authenticated deletion tombstone.
+            itemLiveVersions = mapOf("item-1" to 4, "item-2" to 7, "item-3" to 1),
             vaultEpoch = 2,
         )
 

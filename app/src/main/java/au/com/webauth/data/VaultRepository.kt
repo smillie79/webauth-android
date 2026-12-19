@@ -450,6 +450,7 @@ class VaultRepository(
         authoritativeItem: VaultItemEntity?,
         reasonCode: String,
         reasonMessage: String,
+        vaultKey: ByteArray? = null,
     ): StateUpdateResult = withContext(Dispatchers.IO) {
         try {
             mutex.withLock {
@@ -481,7 +482,8 @@ class VaultRepository(
                         val decision = ItemVersionPolicy.decide(
                             localVersion = localItem?.version,
                             incomingVersion = authoritativeItem.version,
-                            sameContent = localItem != null && itemContentFingerprint(localItem) == itemContentFingerprint(authoritativeItem),
+                            sameContent = localItem != null &&
+                                ItemEquivalence.sameStoredContent(localItem, authoritativeItem, vaultKey),
                         )
                         when (decision) {
                             ItemVersionDecision.APPLY_INCOMING -> {
@@ -610,6 +612,7 @@ class VaultRepository(
         authoritativeItem: VaultItemEntity? = null,
         serverVersion: Int? = null,
         confirmedEpoch: Int = 0,
+        vaultKey: ByteArray? = null,
     ): StateUpdateResult = withContext(Dispatchers.IO) {
         try {
             mutex.withLock {
@@ -663,7 +666,7 @@ class VaultRepository(
                                 localVersion = localItem?.version,
                                 incomingVersion = item.version,
                                 sameContent = localItem != null &&
-                                    itemContentFingerprint(localItem) == itemContentFingerprint(item),
+                                    ItemEquivalence.sameStoredContent(localItem, item, vaultKey),
                             )
                             when (decision) {
                                 ItemVersionDecision.APPLY_INCOMING -> db.vaultItemDao().upsert(item)
