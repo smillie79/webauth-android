@@ -53,9 +53,13 @@ import java.io.File
 import java.util.UUID
 import au.com.webauth.data.FileDigest
 import au.com.webauth.data.PriorSigning
+import au.com.webauth.data.SigningOutcomeMessages
 import au.com.webauth.data.VaultRepository
 import au.com.webauth.data.VaultStore
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlin.coroutines.resume
 
 class DocumentsActivity : AppCompatActivity() {
@@ -353,6 +357,8 @@ class DocumentsActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             try {
+                // D-47: reconcile any unresolved signing before showing history.
+                reconcilePendingSignings(token)
                 val list = withContext(Dispatchers.IO) { VaultApi.listDocuments(token) }
                 accountIdentity = list.identity
                 documents = list.documents
@@ -1165,7 +1171,7 @@ class DocumentsActivity : AppCompatActivity() {
                     withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { cleanUp() }
                 }
             }
-            fun sendToServer(): JSONObject {
+            fun sendToServer(operationId: String, payloadHash: String): JSONObject {
                 val docFile = File(pending.path)
                 val selfieFile = File(selfiePath)
                 val tempDir = fileStore.pendingDirectory()
@@ -1179,6 +1185,8 @@ class DocumentsActivity : AppCompatActivity() {
                         pending.name,
                         "",
                         selfieFile,
+                        operationId,
+                        payloadHash,
                         tempDir,
                     )
                 } finally {
@@ -1186,24 +1194,27 @@ class DocumentsActivity : AppCompatActivity() {
                 }
             }
             try {
-                // D-22 / Q-7: signing goes through the durable journal, recorded
-                // against the account (not the vault key) so the duplicate-signing
-                // protection survives key rotation. Without an account identity
-                // there is nowhere to record it, so signing works as before.
+                // D-22 / Q-7 / D-52: signing goes through the durable journal,
+                // recorded against the account (not the vault key) so the
+                // duplicate-signing protection survives key rotation. If the
+                // account identity/scope cannot be established, refuse to sign
+                // rather than sending an unjournalled request.
                 val store = VaultStore(this@DocumentsActivity)
                 val scope = store.signingScope()
                 if (scope == null) {
-                    val result = withContext(Dispatchers.IO) { sendToServer() }
-                    val delivered = result.optBoolean("emailed", false)
-                    toast(if (delivered) "Signed. A copy was emailed to you." else "Signed. Email delivery failed; use Download.")
-                    refreshDocuments()
+                    cleanUpSafely()
+                    showAccountRecoveryRequired()
                     return@launch
                 }
                 val (documentDigest, photoDigest) = withContext(Dispatchers.IO) {
                     SigningInputPolicy.requireSelfie(File(selfiePath))
                     FileDigest.sha256Hex(File(pending.path)) to FileDigest.sha256Hex(File(selfiePath))
                 }
+                // D-47: check authoritative status first so an earlier unknown
+                // signing is not misreported and never blindly resubmitted.
+                reconcilePendingSignings(authToken)
                 val prior = store.repository.priorSignings(scope, documentDigest)
+                var signAgainConfirmed = false
                 if (prior.isNotEmpty()) {
                     if (!confirmSignAgain(prior)) {
                         cleanUpSafely()
@@ -1211,7 +1222,7 @@ class DocumentsActivity : AppCompatActivity() {
                         statusView.text = "Signing cancelled."
                         return@launch
                     }
-                    store.repository.closeUnknownSigningsByUser(scope, documentDigest)
+                    signAgainConfirmed = true
                 }
                 val outcome = store.repository.signDocumentDurably(
                     scope = scope,
@@ -1219,21 +1230,35 @@ class DocumentsActivity : AppCompatActivity() {
                     photoDigest = photoDigest,
                     title = pending.name,
                     location = "",
-                ) { withContext(Dispatchers.IO) { sendToServer() } }
+                    userConfirmedSignAgain = signAgainConfirmed,
+                ) { operationId, payloadHash ->
+                    withContext(Dispatchers.IO) { sendToServer(operationId, payloadHash) }
+                }
                 cleanUpSafely()
                 when (outcome) {
                     is VaultRepository.DurableSignResult.Signed -> {
-                        toast(
-                            when (outcome.response.emailed) {
-                                false -> "Signed. Email delivery failed; use Download."
-                                else -> "Signed. A copy was emailed to you."
-                            },
-                        )
+                        // D-48: delivery wording depends strictly on the server evidence.
+                        toast(SigningOutcomeMessages.signed(outcome.response.emailed))
                         refreshDocuments()
                     }
                     is VaultRepository.DurableSignResult.AcceptedWithoutResult -> {
-                        toast("Signed. Refreshing your documents…")
+                        // D-48: accepted without result metadata is NOT "Signed".
+                        toast(SigningOutcomeMessages.ACCEPTED_AWAITING_CONFIRMATION)
                         refreshDocuments()
+                    }
+                    is VaultRepository.DurableSignResult.ServerAcceptedPersistencePending -> {
+                        // D-46/D-48: server accepted, local confirmation pending;
+                        // keep the awaiting-confirmation wording, never "Signed".
+                        statusView.setTextColor(Palette.SLATE)
+                        statusView.text = "${SigningOutcomeMessages.ACCEPTED_AWAITING_CONFIRMATION} " +
+                            "Your drive will reconcile this locally when storage is available."
+                        toast(SigningOutcomeMessages.ACCEPTED_AWAITING_CONFIRMATION)
+                        refreshDocuments(preserveStatus = true)
+                    }
+                    is VaultRepository.DurableSignResult.LocalPersistencePending -> {
+                        statusView.setTextColor(Palette.RED)
+                        statusView.text = outcome.message
+                        refreshDocuments(preserveStatus = true)
                     }
                     is VaultRepository.DurableSignResult.Refused -> {
                         statusView.setTextColor(Palette.RED)
@@ -1261,6 +1286,34 @@ class DocumentsActivity : AppCompatActivity() {
                 busy = false
             }
         }
+    }
+
+    /**
+     * D-47: query authoritative status for any unresolved signing operations
+     * and adopt terminal outcomes. Never resubmits a signing.
+     */
+    private suspend fun reconcilePendingSignings(token: String) {
+        val store = VaultStore(this)
+        val scope = store.signingScope() ?: return
+        withContext(Dispatchers.IO) {
+            runCatching {
+                store.repository.reconcilePendingSignings(scope) { operationId ->
+                    try {
+                        VaultApi.signingStatus(token, operationId)
+                    } catch (exc: VaultApiException) {
+                        if (exc.status == 404) JSONObject().put("state", "NOT_FOUND") else throw exc
+                    }
+                }
+            }
+        }
+    }
+
+    /** D-52: no account identity/scope means there is nowhere to journal the signing. */
+    private fun showAccountRecoveryRequired() {
+        statusView.setTextColor(Palette.RED)
+        statusView.text = "Account identity unavailable. Unlock or restore this account before signing. " +
+            "Nothing was sent."
+        toast("Account identity unavailable. Nothing was sent.")
     }
 
     /**
@@ -1514,18 +1567,69 @@ class DocumentsActivity : AppCompatActivity() {
 
     private fun download(doc: DocumentSummary, token: String) {
         lifecycleScope.launch {
+            var tempFile: File? = null
             try {
-                val file = withContext(Dispatchers.IO) {
-                    // Never use a server-supplied filename as a path. The id is the
-                    // only component, and the file stays inside signed-documents/.
-                    val safeId = DocumentFileStore.safeComponent(doc.id, "document")
-                    val target = fileStore.signedDocumentFile("$safeId.pdf")
-                    VaultApi.downloadDocumentToFile(token, doc.id, target, validator = { PdfRendererDocumentValidator.validate(it) })
+                // D-26: never use a server-supplied filename as a path. Download
+                // completes to a unique temp sibling, then the authoritative
+                // revision is checked and the file atomically published.
+                val safeId = DocumentFileStore.safeComponent(doc.id, "document")
+                val finalFile = fileStore.signedDocumentFile("$safeId.pdf")
+                val temp = File(
+                    finalFile.parentFile,
+                    ".${finalFile.name}.${UUID.randomUUID()}.part",
+                )
+                tempFile = temp
+                val downloaded = withContext(Dispatchers.IO) {
+                    temp.parentFile?.mkdirs()
+                    VaultApi.downloadDocumentForPublication(
+                        token,
+                        doc.id,
+                        temp,
+                        validator = { PdfRendererDocumentValidator.validate(it) },
+                    )
+                }
+                val revision = downloaded.revision
+                    ?: throw IllegalStateException("The server did not provide a document revision; download refused.")
+                if (doc.revision > 0 && revision < doc.revision) {
+                    toast("A newer version is available. Refresh the list and try again.")
+                    return@launch
+                }
+                val digest = withContext(Dispatchers.IO) { FileDigest.sha256Hex(downloaded.file) }
+                val store = VaultStore(this@DocumentsActivity)
+                val scope = VaultSession.vaultKey?.let { store.scopeFor(it) } ?: store.signingScope()
+                    ?: throw IllegalStateException("Account identity unavailable; cannot save the document.")
+                val outcome = withContext(Dispatchers.IO) {
+                    store.repository.publishDownloadedDocument(
+                        scope = scope,
+                        documentId = doc.id,
+                        revision = revision,
+                        authoritativeRevision = doc.revision,
+                        digest = digest,
+                        localPath = finalFile.path,
+                    ) {
+                        replaceAtomically(temp, finalFile)
+                    }
+                }
+                when (outcome) {
+                    VaultRepository.PublicationResult.Published,
+                    VaultRepository.PublicationResult.Idempotent,
+                    -> Unit
+                    VaultRepository.PublicationResult.Superseded -> {
+                        toast("A newer version is already stored; kept the newer copy.")
+                        return@launch
+                    }
+                    VaultRepository.PublicationResult.DigestConflict -> {
+                        toast("This document changed on the server. Refresh and try again.")
+                        return@launch
+                    }
+                    is VaultRepository.PublicationResult.PersistenceFailed -> throw IllegalStateException(
+                        outcome.error.message ?: "Could not save the document revision.",
+                    )
                 }
                 val uri = androidx.core.content.FileProvider.getUriForFile(
                     this@DocumentsActivity,
                     "${packageName}.fileprovider",
-                    file,
+                    finalFile,
                 )
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "application/pdf"
@@ -1537,7 +1641,22 @@ class DocumentsActivity : AppCompatActivity() {
                 throw exc
             } catch (exc: Exception) {
                 toast(exc.message ?: "Could not download the document.")
+            } finally {
+                tempFile?.let { if (it.exists()) it.delete() }
             }
+        }
+    }
+
+    private fun replaceAtomically(from: File, to: File) {
+        try {
+            Files.move(
+                from.toPath(),
+                to.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
     }
 

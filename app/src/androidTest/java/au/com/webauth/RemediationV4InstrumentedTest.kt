@@ -1,6 +1,7 @@
 package au.com.webauth
 
 import android.content.Context
+import android.os.Looper
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -15,10 +16,18 @@ import au.com.webauth.data.VaultItemEntity
 import au.com.webauth.data.VaultRepository
 import au.com.webauth.data.VaultScopeIdentity
 import au.com.webauth.data.WebAuthDatabase
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -56,7 +65,7 @@ class RemediationV4InstrumentedTest {
 
     private fun openDb(): WebAuthDatabase =
         Room.databaseBuilder(context, WebAuthDatabase::class.java, dbName)
-            .addMigrations(WebAuthDatabase.MIGRATION_1_2)
+            .addMigrations(WebAuthDatabase.MIGRATION_1_2, WebAuthDatabase.MIGRATION_2_3)
             .build()
 
     private fun scope() = VaultScopeIdentity.forVault(email, vaultKey)!!
@@ -80,6 +89,45 @@ class RemediationV4InstrumentedTest {
             folder = item.folder,
             updatedAt = 1L,
         )
+    }
+
+    /**
+     * D-53: while a cutover ticket is deliberately held open, a guarded legacy
+     * mutation called from the main thread must suspend on IO instead of
+     * blocking the main looper. We prove the main looper still runs a probe
+     * coroutine while the mutation is waiting, then release the cutover.
+     */
+    @Test
+    fun d53HeldCutoverNeverBlocksMainThreadAndSuspendingMutationWaitsOffMain() = runBlocking {
+        val mainThread = Looper.getMainLooper().thread
+        val worker = withContext(Dispatchers.Main) {
+            LegacyVaultSource.mutateSuspending { Thread.currentThread() }
+        }
+        assertNotEquals(mainThread, worker)
+
+        val ticket = LegacyVaultSource.beginCutover()
+        val mutation = CoroutineScope(Dispatchers.Main).async {
+            LegacyVaultSource.mutateSuspending { "done" }
+        }
+        try {
+            var mainResponsive = false
+            val probe = CoroutineScope(Dispatchers.Main).launch {
+                delay(1)
+                mainResponsive = true
+            }
+            withTimeout(2_000) {
+                while (!mainResponsive) delay(10)
+            }
+            probe.join()
+            assertTrue("main looper stayed responsive while cutover was held", mainResponsive)
+            assertFalse("guarded mutation must still be waiting for the cutover", mutation.isCompleted)
+            LegacyVaultSource.endCutover(ticket, roomNowAuthoritative = false)
+            assertEquals("done", withTimeout(2_000) { mutation.await() })
+        } finally {
+            if (LegacyVaultSource.isCutoverActive()) {
+                LegacyVaultSource.endCutover(ticket, roomNowAuthoritative = false)
+            }
+        }
     }
 
     /** P1-34: the reviewer's exact scenario during initial import. */

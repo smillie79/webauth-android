@@ -37,6 +37,8 @@ data class DeletionOperationEntity(
     @ColumnInfo(name = "reason_message") val reasonMessage: String? = null,
     @ColumnInfo(name = "created_at") val createdAt: Long,
     @ColumnInfo(name = "updated_at") val updatedAt: Long,
+    /** D-22 decision #3: durable listing sequence observed when the intent was recorded. */
+    @ColumnInfo(name = "listing_sequence", defaultValue = "0") val listingSequence: Long = 0L,
 )
 
 @Entity(tableName = "signing_operations")
@@ -59,6 +61,10 @@ data class SigningOperationEntity(
     @ColumnInfo(name = "verify_url") val verifyUrl: String? = null,
     @ColumnInfo(name = "reason_code") val reasonCode: String? = null,
     @ColumnInfo(name = "reason_message") val reasonMessage: String? = null,
+    /** D-45: explicit user decision; never rewrites the signing outcome. */
+    @ColumnInfo(name = "user_decision") val userDecision: String? = null,
+    @ColumnInfo(name = "replacement_operation") val replacementOperation: String? = null,
+    @ColumnInfo(name = "decision_timestamp") val decisionTimestamp: Long? = null,
     @ColumnInfo(name = "created_at") val createdAt: Long,
     @ColumnInfo(name = "updated_at") val updatedAt: Long,
 )

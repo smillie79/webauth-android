@@ -86,7 +86,7 @@ class DatabaseMigrationInstrumentedTest {
     fun migrationFromVersion1PreservesExistingRecordsAndCreatesNewTables() = runBlocking {
         createVersion1Database()
         val opened = Room.databaseBuilder(context, WebAuthDatabase::class.java, dbName)
-            .addMigrations(WebAuthDatabase.MIGRATION_1_2)
+            .addMigrations(WebAuthDatabase.MIGRATION_1_2, WebAuthDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
         try {
@@ -95,7 +95,12 @@ class DatabaseMigrationInstrumentedTest {
             assertEquals(4, item!!.version)
             assertEquals("cipher", item.ciphertext)
             assertNotNull(opened.deletionOperationDao().find("op-v1"))
-            assertNotNull(opened.signingOperationDao().find("sign-v1"))
+            val migratedSigning = opened.signingOperationDao().find("sign-v1")
+            assertNotNull(migratedSigning)
+            // D-45 v3 columns are additive and nullable for existing rows.
+            assertEquals(null, migratedSigning!!.userDecision)
+            assertEquals(null, migratedSigning.replacementOperation)
+            assertEquals(null, migratedSigning.decisionTimestamp)
             assertNotNull(opened.documentPublicationDao().find("acct", "vault", "doc-v1"))
             assertEquals("kept", opened.syncMetadataDao().find("acct", "vault", "meta-v1")?.value)
 
@@ -133,7 +138,7 @@ class DatabaseMigrationInstrumentedTest {
             SQLiteDatabase.OPEN_READONLY,
         )
         try {
-            assertEquals(2, check.version)
+            assertEquals(3, check.version)
             check.rawQuery("SELECT COUNT(*) FROM `delivery_attempts`", null).use { cursor ->
                 cursor.moveToFirst()
                 assertEquals(1, cursor.getInt(0))
@@ -149,7 +154,7 @@ class DatabaseMigrationInstrumentedTest {
 
     private fun openMigrated(): WebAuthDatabase =
         Room.databaseBuilder(context, WebAuthDatabase::class.java, dbName)
-            .addMigrations(WebAuthDatabase.MIGRATION_1_2)
+            .addMigrations(WebAuthDatabase.MIGRATION_1_2, WebAuthDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 

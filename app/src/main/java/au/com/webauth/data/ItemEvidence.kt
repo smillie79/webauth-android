@@ -23,27 +23,28 @@ sealed interface AbsentItemEvidence {
 /**
  * Pure classification, kept free of Room/Android so it can be unit tested.
  *
- * Accepted deletion evidence:
+ * Accepted deletion evidence (D-49):
  * 1. A CONFIRMED/RECONCILED deletion operation with a server version above the
  *    last live version (Room journal).
- * 2. The legacy app's own record. Legacy code only raises `item_versions`
- *    above `item_live_versions` in two places: after the server confirms a
- *    delete (VaultFragment delete path) and after an *authenticated* server
- *    tombstone (sync path). So `recorded > live` is real evidence, but only
- *    when the live version is actually known. Equal values (the reviewer's
- *    10/10 case), or an install that never tracked live versions, prove nothing.
+ * 2. An explicitly recorded authenticated tombstone version above the last live
+ *    version (legacy `item_deleted_versions`, written only after a delete was
+ *    confirmed or an authenticated tombstone was verified).
+ *
+ * A high-water version above the live version in `item_versions` is NOT
+ * deletion evidence: an edit used to update those two records separately, so a
+ * successful edit interrupted between the writes could leave `versions=11`,
+ * `live=10` with the item still alive. Historical ambiguous differences are
+ * therefore reconciliation-required, never a permanent deletion floor.
  */
 object AbsentItemClassifier {
     fun classify(
         itemId: String,
-        legacyRecordedVersions: Map<String, Int>,
+        legacyDeletedVersions: Map<String, Int>,
         legacyLiveVersions: Map<String, Int>,
         confirmedJournalDeletedVersion: Int?,
         roomLiveVersion: Int = 0,
     ): AbsentItemEvidence {
-        val legacyLive = legacyLiveVersions[itemId]
-        val legacyRecorded = legacyRecordedVersions[itemId]
-        val lastLive = maxOf(legacyLive ?: 0, roomLiveVersion)
+        val lastLive = maxOf(legacyLiveVersions[itemId] ?: 0, roomLiveVersion)
 
         if (confirmedJournalDeletedVersion != null && confirmedJournalDeletedVersion > lastLive) {
             return AbsentItemEvidence.ConfirmedDeletion(
@@ -52,13 +53,10 @@ object AbsentItemClassifier {
                 source = AbsentItemEvidence.Source.DELETION_JOURNAL,
             )
         }
-        // The live version may come from legacy's own record, or from Room's copy
-        // of the item when this install tracks live versions at all.
-        val liveVersionKnown = legacyLive != null ||
-            (roomLiveVersion > 0 && legacyLiveVersions.isNotEmpty())
-        if (liveVersionKnown && legacyRecorded != null && legacyRecorded > lastLive) {
+        val explicitLegacyDeleted = legacyDeletedVersions[itemId]
+        if (explicitLegacyDeleted != null && explicitLegacyDeleted > lastLive) {
             return AbsentItemEvidence.ConfirmedDeletion(
-                deletedVersion = legacyRecorded,
+                deletedVersion = explicitLegacyDeleted,
                 lastLiveVersion = lastLive,
                 source = AbsentItemEvidence.Source.LEGACY_AUTHENTICATED_TOMBSTONE,
             )

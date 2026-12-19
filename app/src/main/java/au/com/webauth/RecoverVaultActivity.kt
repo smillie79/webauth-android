@@ -115,7 +115,7 @@ class RecoverVaultActivity : AppCompatActivity() {
                 )
                 recoveryProof = proof
                 recoveryTicket = recovered.ticket
-                if (!prefs.adoptVaultEpoch(recovered.vaultEpoch)) {
+                if (!withContext(Dispatchers.IO) { prefs.adoptVaultEpoch(recovered.vaultEpoch) }) {
                     vaultKey.fill(0)
                     throw IllegalStateException("The server reported an older vault epoch. Recovery refused.")
                 }
@@ -240,7 +240,7 @@ class RecoverVaultActivity : AppCompatActivity() {
                     status.text = "The vault session changed. Start recovery again."
                     return@launch
                 }
-                if (!prefs.adoptVaultEpoch(epoch)) {
+                if (!withContext(Dispatchers.IO) { prefs.adoptVaultEpoch(epoch) }) {
                     vaultKey.fill(0)
                     masterKey?.fill(0)
                     status.setTextColor(Palette.RED)

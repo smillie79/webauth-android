@@ -92,7 +92,7 @@ class D23ProcessDeathInstrumentedTest {
 
     private fun openDb(): WebAuthDatabase =
         Room.databaseBuilder(context, WebAuthDatabase::class.java, dbName)
-            .addMigrations(WebAuthDatabase.MIGRATION_1_2)
+            .addMigrations(WebAuthDatabase.MIGRATION_1_2, WebAuthDatabase.MIGRATION_2_3)
             .build()
 
     private fun victimPid(): Int? {

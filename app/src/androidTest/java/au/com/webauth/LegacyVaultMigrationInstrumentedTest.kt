@@ -17,6 +17,7 @@ import au.com.webauth.data.LegacyVaultMetadata
 import au.com.webauth.data.LegacyVaultMigrationCoordinator
 import au.com.webauth.data.LegacyVaultSnapshot
 import au.com.webauth.data.MigrationCheck
+import au.com.webauth.data.VaultItemCodec
 import au.com.webauth.data.VaultItemEntity
 import au.com.webauth.data.VaultRepository
 import au.com.webauth.data.VaultScopeIdentity
@@ -85,7 +86,7 @@ class LegacyVaultMigrationInstrumentedTest {
 
     private fun openDb(): WebAuthDatabase =
         Room.databaseBuilder(context, WebAuthDatabase::class.java, dbName)
-            .addMigrations(WebAuthDatabase.MIGRATION_1_2)
+            .addMigrations(WebAuthDatabase.MIGRATION_1_2, WebAuthDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 
@@ -314,6 +315,8 @@ class LegacyVaultMigrationInstrumentedTest {
                 knownItemIds = setOf("item-1", "item-3"),
                 itemVersions = mapOf("item-1" to 5, "item-2" to 8, "item-3" to 1),
                 itemLiveVersions = mapOf("item-1" to 5, "item-3" to 1),
+                // D-49: item-2's v8 tombstone is explicit authenticated evidence.
+                itemDeletedVersions = mapOf("item-2" to 8),
                 itemFormatsV2 = mapOf("item-1" to true, "item-3" to true),
                 vaultEpoch = 2,
             )
@@ -375,9 +378,9 @@ class LegacyVaultMigrationInstrumentedTest {
         val finalMetadata = LegacyVaultMetadata(
             knownItemIds = setOf("item-1", "item-3"),
             itemVersions = mapOf("item-1" to 5, "item-2" to 8, "item-3" to 1),
-            // D-38: legacy's own live-version record (item-2 was live at v7)
-            // is what makes the recorded v8 an authenticated deletion tombstone.
+            // D-49: explicit authenticated tombstone evidence, not an inferred version gap.
             itemLiveVersions = mapOf("item-1" to 4, "item-2" to 7, "item-3" to 1),
+            itemDeletedVersions = mapOf("item-2" to 8),
             vaultEpoch = 2,
         )
 
@@ -428,6 +431,66 @@ class LegacyVaultMigrationInstrumentedTest {
             assertEquals(finalItems, restarted.eligibleVaultItems(scope, vaultKey))
         } finally {
             reopenedDb.close()
+        }
+    }
+
+    @Test
+    fun d49InterruptedEditBetweenBookkeepingWritesRemainsRecoverable() = runBlocking {
+        val scope = scope()
+        val prefs = VaultPrefs(context)
+        prefs.email = email
+        // Reproduce the old separate-write interrupted edit: high-water moved to
+        // 11, live version stayed at 10, and no explicit deletion evidence exists.
+        prefs.noteItemVersion("pw", 11)
+        prefs.noteItemLiveVersion("pw", 10)
+        val metadata = prefs.legacyMetadataRead().toMetadataOrNull()!!
+        assertTrue(metadata.itemDeletedVersions.isEmpty())
+
+        val db = openDb()
+        try {
+            val repo = VaultRepository(db, clock = { 1_000L })
+            // Migration with the item absent: the ambiguous gap must NOT become
+            // a permanent deletion floor.
+            assertEquals(
+                VaultRepository.MigrationResult.Completed(0),
+                repo.migrateLegacySnapshot(scope, vaultKey, snapshot(emptyList(), metadata)),
+            )
+            val record = db.itemVersionRecordDao().find(scope.accountId, scope.vaultId, "pw")!!
+            assertEquals(0, record.highestDeletedVersion)
+            assertEquals(10, record.highestLiveVersion)
+            assertTrue("pw" in repo.itemsAwaitingReconciliation(scope))
+
+            // The legitimate version 11 returns from the server and is recoverable.
+            val live11 = item("pw", 11, "Password")
+            val (ciphertext, nonce) = VaultItemCodec.encrypt(live11, vaultKey)
+            val result = repo.upsertItem(
+                VaultItemEntity(
+                    accountId = scope.accountId,
+                    vaultId = scope.vaultId,
+                    itemId = live11.id,
+                    type = live11.type,
+                    ciphertext = ciphertext,
+                    nonce = nonce,
+                    format = VaultItemCodec.LOCAL_FORMAT,
+                    version = live11.version,
+                    folder = live11.folder,
+                    updatedAt = 2_000L,
+                ),
+                vaultKey = vaultKey,
+            )
+            assertEquals(VaultRepository.ItemUpsertResult.APPLIED, result)
+            assertEquals(listOf(live11), repo.eligibleVaultItems(scope, vaultKey))
+            assertTrue(repo.itemsAwaitingReconciliation(scope).isEmpty())
+            assertEquals(11, db.itemVersionRecordDao().find(scope.accountId, scope.vaultId, "pw")!!.highestLiveVersion)
+            assertEquals(0, db.itemVersionRecordDao().find(scope.accountId, scope.vaultId, "pw")!!.highestDeletedVersion)
+
+            // And the new atomic path updates high-water and live together.
+            prefs.noteItemAcceptedVersion("pw2", 11, formatV2 = true)
+            assertEquals(11, prefs.itemVersionHighWater("pw2"))
+            assertEquals(11, prefs.itemLiveVersion("pw2"))
+            assertEquals(0, prefs.itemDeletedVersion("pw2"))
+        } finally {
+            db.close()
         }
     }
 

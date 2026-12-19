@@ -266,9 +266,13 @@ class EditItemActivity : AppCompatActivity() {
                             // Next sync re-applies the server copy.
                         }
                         is StorageMode.Legacy -> {
-                            VaultPrefs(this@EditItemActivity).noteItemVersion(id, newVersion)
-                            VaultPrefs(this@EditItemActivity).noteItemLiveVersion(id, newVersion)
-                            VaultPrefs(this@EditItemActivity).noteItemFormatV2(id)
+                            // D-49: one gate + one editor commit; an interruption can
+                            // never leave high-water > live for a successful edit.
+                            VaultPrefs(this@EditItemActivity).noteItemAcceptedVersion(
+                                id,
+                                newVersion,
+                                formatV2 = true,
+                            )
                         }
                         null -> Unit
                     }

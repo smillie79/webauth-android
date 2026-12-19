@@ -54,6 +54,11 @@ class VaultRepository(
         java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     companion object {
+        /** D-45: user decision stored separately from the unresolved signing outcome. */
+        const val USER_DECISION_SIGN_AGAIN = "SIGN_AGAIN"
+        /** D-22 decision #3: monotonic durable server-listing sequence metadata key. */
+        const val LISTING_SEQUENCE_KEY = "server_listing_sequence_v1"
+
         @Volatile
         private var instance: VaultRepository? = null
 
@@ -172,6 +177,9 @@ class VaultRepository(
                         return@withTransaction DeletionIntentResult.AlreadyExists
                     }
                     val now = clock()
+                    val listingSequence = db.syncMetadataDao()
+                        .find(scope.accountId, scope.vaultId, LISTING_SEQUENCE_KEY)
+                        ?.value?.toLongOrNull() ?: 0L
                     db.deletionOperationDao().upsert(
                         DeletionOperationEntity(
                             operationId = operationId,
@@ -184,6 +192,7 @@ class VaultRepository(
                             state = DeletionState.INTENT.name,
                             createdAt = now,
                             updatedAt = now,
+                            listingSequence = listingSequence,
                         ),
                     )
                     faults.afterWriteBeforeCommit("deletion_intent")
@@ -1028,6 +1037,22 @@ class VaultRepository(
     sealed interface DurableDeleteResult {
         /** Server confirmed; item removed and deletion floor recorded. */
         data class Deleted(val serverVersion: Int) : DurableDeleteResult
+        /**
+         * D-46: the server accepted/confirmed the delete but the local
+         * confirmation or reconciliation transaction did not complete. The
+         * operation stays unresolved and the next sync retries it; never report
+         * this as fully Deleted.
+         */
+        data class ServerAcceptedPersistencePending(
+            val serverVersion: Int,
+            val message: String,
+        ) : DurableDeleteResult
+        /**
+         * D-46: server definitively refused, but the local restore/reconcile
+         * transaction did not complete. Journal remains for retry; never claim
+         * the item is visible/complete until local persistence succeeds.
+         */
+        data class LocalPersistencePending(val message: String) : DurableDeleteResult
         /** Server definitively refused; the item stays visible. */
         data class Rejected(val status: Int, val message: String) : DurableDeleteResult
         /** Outcome unknown (network). Item stays hidden until the next sync reconciles it. */
@@ -1048,6 +1073,7 @@ class VaultRepository(
             LegacyMigrationMetadata.KNOWN_ITEM_IDS,
             LegacyMigrationMetadata.ITEM_VERSIONS,
             LegacyMigrationMetadata.ITEM_LIVE_VERSIONS,
+            LegacyMigrationMetadata.ITEM_DELETED_VERSIONS,
             LegacyMigrationMetadata.ITEM_FORMATS_V2,
         )
         val rows = HashMap<String, String?>()
@@ -1173,9 +1199,7 @@ class VaultRepository(
             db.withTransaction {
                 requireRoomAuthority(scope)
                 val books = readBookkeepingLocked(scope)
-                books.noteItemVersion(item.id, item.version)
-                books.noteItemLiveVersion(item.id, item.version)
-                books.noteItemFormatV2(item.id)
+                books.noteItemAcceptedVersion(item.id, item.version, formatV2 = true)
                 writeBookkeepingLocked(scope, books)
                 upsertItemLocked(entityFor(scope, item, vaultKey), confirmedEpoch, vaultKey)
             }
@@ -1192,7 +1216,7 @@ class VaultRepository(
     suspend fun deleteItemDurably(
         scope: OperationScope,
         item: VaultItem,
-        submit: suspend () -> Int,
+        submit: suspend (operationId: String, payloadHash: String) -> Int,
     ): DurableDeleteResult {
         val operationId = UUID.randomUUID().toString()
         val payloadHash = OperationPayload(
@@ -1208,7 +1232,7 @@ class VaultRepository(
         }
         inFlightDeletions.add(operationId)
         try {
-            return submitRecordedDeletion(operationId, submit)
+            return submitRecordedDeletion(operationId, payloadHash, submit)
         } finally {
             inFlightDeletions.remove(operationId)
         }
@@ -1216,25 +1240,31 @@ class VaultRepository(
 
     private suspend fun submitRecordedDeletion(
         operationId: String,
-        submit: suspend () -> Int,
+        payloadHash: String,
+        submit: suspend (operationId: String, payloadHash: String) -> Int,
     ): DurableDeleteResult {
         if (markDeletionState(operationId, DeletionState.SUBMITTED) != StateUpdateResult.UPDATED) {
             cancelDeletionBeforeSubmission(operationId, "submission_not_recorded")
             return DurableDeleteResult.NotStarted("The deletion could not be recorded locally.")
         }
         val serverVersion = try {
-            submit()
+            submit(operationId, payloadHash)
         } catch (exc: CancellationException) {
             // May or may not have reached the server: stays SUBMITTED for reconciliation.
             throw exc
         } catch (exc: VaultApiException) {
             if (DeletionFailurePolicy.isDefinitiveRefusal(exc.status)) {
-                rejectDeletionAndRestore(
+                val rejected = rejectDeletionAndRestore(
                     operationId,
                     authoritativeItem = null,
                     reasonCode = "server_refused_${exc.status}",
                     reasonMessage = exc.message ?: "Server refused the deletion.",
                 )
+                if (rejected != StateUpdateResult.UPDATED && rejected != StateUpdateResult.UNCHANGED) {
+                    return DurableDeleteResult.LocalPersistencePending(
+                        "The server refused the deletion, but the local record could not be updated ($rejected).",
+                    )
+                }
                 completeDeletionReconciliation(operationId)
                 return DurableDeleteResult.Rejected(exc.status, exc.message ?: "Server refused the deletion.")
             }
@@ -1243,8 +1273,20 @@ class VaultRepository(
             return DurableDeleteResult.Pending(exc.message ?: "Deletion outcome unknown.")
         }
         val confirmed = applyDeletionConfirmation(operationId, serverVersion)
-        if (confirmed == StateUpdateResult.UPDATED || confirmed == StateUpdateResult.UNCHANGED) {
-            completeDeletionReconciliation(operationId)
+        if (confirmed != StateUpdateResult.UPDATED && confirmed != StateUpdateResult.UNCHANGED) {
+            // D-46: the server accepted the delete; the journal row remains
+            // SUBMITTED/RECONCILIATION_REQUIRED so the next sync retries it.
+            return DurableDeleteResult.ServerAcceptedPersistencePending(
+                serverVersion,
+                "The server deleted this login, but the local confirmation could not be saved ($confirmed).",
+            )
+        }
+        val reconciled = completeDeletionReconciliation(operationId)
+        if (reconciled != StateUpdateResult.UPDATED && reconciled != StateUpdateResult.UNCHANGED) {
+            return DurableDeleteResult.ServerAcceptedPersistencePending(
+                serverVersion,
+                "The server deleted this login, but local reconciliation is still pending ($reconciled).",
+            )
         }
         return DurableDeleteResult.Deleted(serverVersion)
     }
@@ -1262,21 +1304,44 @@ class VaultRepository(
      * - CONFLICT / unknown states: untouched (need resolveDeletionConflict).
      *
      * Operations still being submitted in this process, or recorded at or
-     * after [listingRequestedAt], are skipped: a listing fetched before the
-     * server processed a delete would otherwise "restore" a deleted item.
+     * after the durable [listingSequence] boundary, are skipped: a listing
+     * fetched before the server processed a delete would otherwise "restore"
+     * a deleted item. The boundary is a persisted monotonic sequence, never
+     * the device wall clock (so clock changes cannot affect reconciliation).
      *
      * Returns the number of operations still unresolved.
      */
+    suspend fun beginServerListing(scope: OperationScope): Long = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            db.withTransaction {
+                val current = db.syncMetadataDao()
+                    .find(scope.accountId, scope.vaultId, LISTING_SEQUENCE_KEY)
+                    ?.value?.toLongOrNull() ?: 0L
+                val next = current + 1
+                db.syncMetadataDao().upsert(
+                    SyncMetadataEntity(
+                        accountId = scope.accountId,
+                        vaultId = scope.vaultId,
+                        metadataKey = LISTING_SEQUENCE_KEY,
+                        value = next.toString(),
+                        updatedAt = clock(),
+                    ),
+                )
+                next
+            }
+        }
+    }
+
     suspend fun reconcilePendingDeletions(
         scope: OperationScope,
         vaultKey: ByteArray,
         liveServerItems: Map<String, VaultItem>,
         authenticatedTombstones: Map<String, Int>,
-        listingRequestedAt: Long,
+        listingSequence: Long,
     ): Int {
         var unresolved = 0
         for (op in unresolvedDeletions(scope)) {
-            if (op.operationId in inFlightDeletions || op.createdAt >= listingRequestedAt) {
+            if (op.operationId in inFlightDeletions || op.listingSequence >= listingSequence) {
                 unresolved++
                 continue
             }
@@ -1407,6 +1472,18 @@ class VaultRepository(
         data class Signed(val response: SignResponse) : DurableSignResult
         /** Server returned success but without result metadata; recorded as PROCESSING. */
         data class AcceptedWithoutResult(val response: SignResponse) : DurableSignResult
+        /**
+         * D-46: the server accepted the signing, but the local transaction that
+         * records the result/delivery did not complete. The operation is marked
+         * for reconciliation (or left for the server status query) and must
+         * never be reported as fully Signed/Confirmed.
+         */
+        data class ServerAcceptedPersistencePending(
+            val response: SignResponse,
+            val message: String,
+        ) : DurableSignResult
+        /** D-46: server outcome known but local journal update failed; retry later. */
+        data class LocalPersistencePending(val message: String) : DurableSignResult
         /** Server definitively refused; nothing was signed (FAILED). */
         data class Refused(val status: Int, val message: String) : DurableSignResult
         /** Outcome unknown (network): RECONCILIATION_REQUIRED, never auto-resubmitted. */
@@ -1436,33 +1513,69 @@ class VaultRepository(
      */
     suspend fun priorSignings(scope: OperationScope, documentDigest: String): List<PriorSigning> =
         withContext(Dispatchers.IO) {
-            db.signingOperationDao()
-                .forScope(scope.accountId, scope.vaultId)
-                .filter { it.documentDigest == documentDigest && it.signingState != SigningState.FAILED.name }
-                .map { PriorSigning(it.operationId, it.signingState, it.documentId, it.createdAt) }
+            try {
+                mutex.withLock {
+                    db.withTransaction {
+                        migrateSigningScopesLocked(scope)
+                        db.signingOperationDao()
+                            .forScope(scope.accountId, scope.vaultId)
+                            .filter {
+                                it.documentDigest == documentDigest &&
+                                    it.signingState != SigningState.FAILED.name &&
+                                    it.userDecision != USER_DECISION_SIGN_AGAIN
+                            }
+                            .map { PriorSigning(it.operationId, it.signingState, it.documentId, it.createdAt) }
+                    }
+                }
+            } catch (exc: CancellationException) {
+                throw exc
+            }
         }
 
     /**
-     * The user has seen an unknown-outcome signing and chosen to sign again.
-     * That explicit decision closes the old record (FAILED, with the reason
-     * saying exactly why) so it is not offered for recovery forever. Records
-     * that definitely signed are left untouched.
+     * D-52: pre-Q-7 development builds stored signing rows under the vault-key
+     * scope. When the account signing scope is used, move those rows to
+     * `signing:v1` (operation id is the primary key, so no collisions).
      */
-    suspend fun closeUnknownSigningsByUser(scope: OperationScope, documentDigest: String): Int {
-        var closed = 0
-        for (prior in priorSignings(scope, documentDigest)) {
-            if (prior.definitelySigned) continue
-            if (updateSigningState(
-                    prior.operationId,
-                    SigningState.FAILED,
-                    reasonCode = "user_signed_again_after_unknown_outcome",
-                    reasonMessage = "The user chose to sign again; the earlier outcome was never confirmed.",
-                ) == StateUpdateResult.UPDATED
-            ) {
-                closed++
+    private suspend fun migrateSigningScopesLocked(scope: OperationScope) {
+        if (scope.vaultId != VaultScopeIdentity.SIGNING_VAULT_ID) return
+        db.signingOperationDao().migrateScopesToAccount(scope.accountId, scope.vaultId)
+    }
+
+    /**
+     * D-45: record the user's explicit SIGN_AGAIN decision on an unresolved
+     * signing while preserving its original RECONCILIATION_REQUIRED outcome.
+     * The new operation id is stored as [replacement_operation] in the SAME
+     * transaction that creates the replacement, so a process kill cannot
+     * leave the decision and the replacement out of sync.
+     */
+    private suspend fun recordUserSignAgainLocked(
+        operation: SigningOperationEntity,
+        priorDocumentDigest: String,
+        now: Long,
+    ) {
+        migrateSigningScopesLocked(
+            OperationScope(operation.accountId, operation.vaultId),
+        )
+        val rows = db.signingOperationDao()
+            .forScope(operation.accountId, operation.vaultId)
+            .filter {
+                it.operationId != operation.operationId &&
+                    it.documentDigest == priorDocumentDigest &&
+                    it.signingState != SigningState.SIGNED.name &&
+                    it.signingState != SigningState.FAILED.name &&
+                    it.userDecision == null
             }
+        for (prior in rows) {
+            db.signingOperationDao().upsert(
+                prior.copy(
+                    userDecision = USER_DECISION_SIGN_AGAIN,
+                    replacementOperation = operation.operationId,
+                    decisionTimestamp = now,
+                    updatedAt = now,
+                ),
+            )
         }
-        return closed
     }
 
     /**
@@ -1478,16 +1591,18 @@ class VaultRepository(
         photoDigest: String,
         title: String,
         location: String,
-        submit: suspend () -> JSONObject,
+        userConfirmedSignAgain: Boolean = false,
+        submit: suspend (operationId: String, payloadHash: String) -> JSONObject,
     ): DurableSignResult {
         val operationId = UUID.randomUUID().toString()
+        val payloadHash = signingPayloadHash(scope, documentDigest, photoDigest, title, location)
         val now = clock()
         val created = createSigningOperation(
             SigningOperationEntity(
                 operationId = operationId,
                 accountId = scope.accountId,
                 vaultId = scope.vaultId,
-                payloadHash = signingPayloadHash(scope, documentDigest, photoDigest, title, location),
+                payloadHash = payloadHash,
                 documentDigest = documentDigest,
                 photoDigest = photoDigest,
                 // No plaintext title or filename is stored locally.
@@ -1497,12 +1612,14 @@ class VaultRepository(
                 createdAt = now,
                 updatedAt = now,
             ),
+            priorDocumentDigest = documentDigest,
+            userConfirmedSignAgain = userConfirmedSignAgain,
         )
         if (created != SigningCreateResult.Persisted) {
             return DurableSignResult.NotStarted("The signing record could not be saved locally ($created).")
         }
         val json = try {
-            submit()
+            submit(operationId, payloadHash)
         } catch (exc: CancellationException) {
             withContext(NonCancellable) {
                 updateSigningState(operationId, SigningState.RECONCILIATION_REQUIRED, "cancelled_during_submit", null)
@@ -1511,47 +1628,256 @@ class VaultRepository(
         } catch (exc: VaultApiException) {
             val message = exc.message ?: "The server refused to sign the document."
             if (SigningFailurePolicy.isDefinitiveRefusal(exc.status)) {
-                updateSigningState(operationId, SigningState.FAILED, "server_refused_${exc.status}", message)
+                val updated = updateSigningState(operationId, SigningState.FAILED, "server_refused_${exc.status}", message)
+                if (updated != StateUpdateResult.UPDATED && updated != StateUpdateResult.UNCHANGED) {
+                    return DurableSignResult.LocalPersistencePending(
+                        "The server refused the signing, but the local record could not be updated ($updated). Nothing was signed.",
+                    )
+                }
                 return DurableSignResult.Refused(exc.status, message)
             }
-            updateSigningState(operationId, SigningState.RECONCILIATION_REQUIRED, "server_status_${exc.status}", message)
+            val updated = updateSigningState(
+                operationId,
+                SigningState.RECONCILIATION_REQUIRED,
+                "server_status_${exc.status}",
+                message,
+            )
+            if (updated != StateUpdateResult.UPDATED && updated != StateUpdateResult.UNCHANGED) {
+                return DurableSignResult.LocalPersistencePending(
+                    "The signing outcome is unknown and the local record could not be updated ($updated). Check your documents before signing again.",
+                )
+            }
             return DurableSignResult.Unknown(message)
         } catch (exc: Exception) {
             val message = exc.message ?: "The signing outcome is unknown."
-            updateSigningState(operationId, SigningState.RECONCILIATION_REQUIRED, "transport_failure", message)
+            val updated = updateSigningState(
+                operationId,
+                SigningState.RECONCILIATION_REQUIRED,
+                "transport_failure",
+                message,
+            )
+            if (updated != StateUpdateResult.UPDATED && updated != StateUpdateResult.UNCHANGED) {
+                return DurableSignResult.LocalPersistencePending(
+                    "The signing outcome is unknown and the local record could not be updated ($updated). Check your documents before signing again.",
+                )
+            }
             return DurableSignResult.Unknown(message)
         }
         val response = SignResponse.parse(json)
         if (!response.hasResult) {
             // One transition carrying the reason (a same-state update records nothing).
-            updateSigningState(
+            val updated = updateSigningState(
                 operationId,
                 SigningState.PROCESSING,
                 "result_metadata_missing",
                 "The server accepted the document but did not return the signed result details.",
             )
-            return DurableSignResult.AcceptedWithoutResult(response)
+            return when (updated) {
+                StateUpdateResult.UPDATED, StateUpdateResult.UNCHANGED ->
+                    DurableSignResult.AcceptedWithoutResult(response)
+                else -> DurableSignResult.ServerAcceptedPersistencePending(
+                    response,
+                    "The signing request was accepted, but local confirmation could not be saved ($updated).",
+                )
+            }
         }
-        updateSigningState(operationId, SigningState.PROCESSING)
-        completeSigning(operationId, response.documentId, response.resultHash, response.verifyUrl)
-        when (response.emailed) {
-            true -> updateDeliveryState(operationId, DeliveryState.ACCEPTED, deliveryId = "local-$operationId")
-            false -> updateDeliveryState(
+        // D-46: signing state + result metadata + delivery state commit in one
+        // Room transaction, and every transition result is checked.
+        val persisted = persistSigningOutcome(operationId, response)
+        if (persisted == StateUpdateResult.UPDATED || persisted == StateUpdateResult.UNCHANGED) {
+            return DurableSignResult.Signed(response)
+        }
+        // Schedule reconciliation: leave the durable row in a state the next
+        // sync/status query can resolve rather than claiming it is signed.
+        withContext(NonCancellable) {
+            updateSigningState(
                 operationId,
-                DeliveryState.FAILED,
-                deliveryId = "local-$operationId",
-                reasonCode = "server_reported_not_emailed",
+                SigningState.RECONCILIATION_REQUIRED,
+                "server_accepted_local_persistence_pending",
+                "The server accepted the signing, but the local result could not be saved ($persisted).",
             )
-            null -> Unit
         }
-        return DurableSignResult.Signed(response)
+        return DurableSignResult.ServerAcceptedPersistencePending(
+            response,
+            "The signing request was accepted, but local confirmation could not be saved ($persisted) and will be reconciled.",
+        )
     }
 
-    suspend fun createSigningOperation(operation: SigningOperationEntity): SigningCreateResult =
+    /**
+     * D-47 / contract 1.2: reconcile unresolved signing operations against the
+     * authoritative server status query. Returns the number still unresolved.
+     * Never resubmits the signing; only adopts a terminal server outcome.
+     */
+    suspend fun reconcilePendingSignings(
+        scope: OperationScope,
+        lookup: suspend (operationId: String) -> JSONObject?,
+    ): Int = withContext(Dispatchers.IO) {
+        val pending = db.signingOperationDao()
+            .forScope(scope.accountId, scope.vaultId)
+            .filter {
+                it.signingState == SigningState.RECONCILIATION_REQUIRED.name ||
+                    it.signingState == SigningState.PROCESSING.name
+            }
+        var unresolved = 0
+        for (op in pending) {
+            val status = try {
+                lookup(op.operationId)
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (_: Exception) {
+                null
+            }
+            if (status == null) {
+                unresolved++
+                continue
+            }
+            val state = status.optString("signing_state")
+                .ifBlank { status.optString("state") }
+                .uppercase()
+            when (state) {
+                "SIGNED" -> {
+                    val resultJson = status.optJSONObject("result")
+                    val response = if (resultJson != null) SignResponse.parse(resultJson) else SignResponse("", "", "", null)
+                    if (!response.hasResult) {
+                        unresolved++
+                    } else {
+                        val updated = persistSigningOutcome(op.operationId, response)
+                        if (updated != StateUpdateResult.UPDATED && updated != StateUpdateResult.UNCHANGED) {
+                            unresolved++
+                        }
+                    }
+                }
+                "FAILED", "REJECTED" -> {
+                    val code = status.optString("error_code").ifBlank { "server_reported_failed" }
+                    val message = status.optString("reason").ifBlank { "The server reported that the signing failed." }
+                    val updated = updateSigningState(op.operationId, SigningState.FAILED, code, message)
+                    if (updated != StateUpdateResult.UPDATED && updated != StateUpdateResult.UNCHANGED) {
+                        unresolved++
+                    }
+                }
+                "PROCESSING" -> unresolved++
+                else -> unresolved++
+            }
+        }
+        unresolved
+    }
+
+    /**
+     * D-46: persist a complete signing result in ONE transaction: SIGNED state,
+     * documentId/resultHash/verifyUrl, and the delivery outcome/id/attempt.
+     * Either all of it commits or none of it does.
+     */
+    suspend fun persistSigningOutcome(
+        operationId: String,
+        response: SignResponse,
+    ): StateUpdateResult {
+        if (!response.hasResult) return StateUpdateResult.REJECTED_REGRESSION
+        return withContext(Dispatchers.IO) {
+            try {
+                mutex.withLock {
+                    db.withTransaction {
+                        val existing = db.signingOperationDao().find(operationId)
+                            ?: return@withTransaction StateUpdateResult.NOT_FOUND
+                        val current = SigningState.valueOf(existing.signingState)
+                        val now = clock()
+                        var row = existing
+                        val alreadySigned = current == SigningState.SIGNED
+                        if (alreadySigned) {
+                            val same = existing.documentId == response.documentId &&
+                                existing.resultHash == response.resultHash &&
+                                existing.verifyUrl == response.verifyUrl
+                            if (!same) return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        } else {
+                            val canComplete = when (current) {
+                                SigningState.PREPARED ->
+                                    SigningStateMachine.canTransition(SigningState.PREPARED, SigningState.PROCESSING) &&
+                                        SigningStateMachine.canTransition(SigningState.PROCESSING, SigningState.SIGNED)
+                                SigningState.PROCESSING,
+                                SigningState.RECONCILIATION_REQUIRED,
+                                -> SigningStateMachine.canTransition(current, SigningState.SIGNED)
+                                else -> false
+                            }
+                            if (!canComplete) return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            row = row.copy(
+                                signingState = SigningState.SIGNED.name,
+                                documentId = response.documentId,
+                                resultHash = response.resultHash,
+                                verifyUrl = response.verifyUrl,
+                                updatedAt = now,
+                            )
+                        }
+                        var deliveryUpdated = false
+                        val deliveryTarget = when (response.emailed) {
+                            true -> DeliveryState.ACCEPTED
+                            false -> DeliveryState.FAILED
+                            null -> null
+                        }
+                        var deliveryAttemptId: String? = null
+                        var deliveryReasonCode: String? = null
+                        if (deliveryTarget != null) {
+                            val currentDelivery = DeliveryState.valueOf(existing.deliveryState)
+                            val deliveryId = existing.deliveryId ?: "local-$operationId"
+                            if (existing.deliveryId != null && existing.deliveryId != deliveryId) {
+                                return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
+                            if (currentDelivery != deliveryTarget) {
+                                if (!DeliveryStateMachine.canTransition(currentDelivery, deliveryTarget)) {
+                                    return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                                }
+                                deliveryReasonCode = if (deliveryTarget == DeliveryState.FAILED) {
+                                    "server_reported_not_emailed"
+                                } else {
+                                    existing.reasonCode
+                                }
+                                row = row.copy(
+                                    deliveryState = deliveryTarget.name,
+                                    deliveryId = deliveryId,
+                                    reasonCode = deliveryReasonCode,
+                                    updatedAt = now,
+                                )
+                                deliveryUpdated = true
+                                deliveryAttemptId = deliveryId
+                            }
+                        }
+                        val changed = row != existing
+                        if (changed) {
+                            db.signingOperationDao().upsert(row)
+                            if (deliveryUpdated && deliveryTarget != null && deliveryAttemptId != null) {
+                                recordDeliveryAttempt(
+                                    operationId,
+                                    deliveryAttemptId,
+                                    deliveryTarget,
+                                    null,
+                                    deliveryReasonCode,
+                                    existing.reasonMessage,
+                                    now,
+                                )
+                            }
+                        }
+                        faults.beforeCommit("signing_outcome")
+                        if (changed) StateUpdateResult.UPDATED else StateUpdateResult.UNCHANGED
+                    }
+                }
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (_: Exception) {
+                StateUpdateResult.PERSISTENCE_FAILED
+            }
+        }
+    }
+
+    suspend fun createSigningOperation(
+        operation: SigningOperationEntity,
+        priorDocumentDigest: String? = null,
+        userConfirmedSignAgain: Boolean = false,
+    ): SigningCreateResult =
         withContext(Dispatchers.IO) {
             try {
                 mutex.withLock {
                     db.withTransaction {
+                        migrateSigningScopesLocked(
+                            OperationScope(operation.accountId, operation.vaultId),
+                        )
                         val existing = db.signingOperationDao().find(operation.operationId)
                         if (existing != null) {
                             if (existing.accountId != operation.accountId ||
@@ -1569,6 +1895,9 @@ class VaultRepository(
                             "New signing operation must start NOT_REQUESTED"
                         }
                         db.signingOperationDao().upsert(operation)
+                        if (userConfirmedSignAgain && priorDocumentDigest != null) {
+                            recordUserSignAgainLocked(operation, priorDocumentDigest, clock())
+                        }
                         faults.afterWriteBeforeCommit("signing_prepare")
                         faults.beforeCommit("signing_prepare")
                         SigningCreateResult.Persisted
@@ -1924,6 +2253,64 @@ class VaultRepository(
         }
     }
 
+    /**
+     * D-26: revision-guarded publication of a completed download. The revision
+     * check, atomic file replacement and publication metadata update run under
+     * one repository lock so an older download cannot overwrite a newer one.
+     */
+    suspend fun publishDownloadedDocument(
+        scope: OperationScope,
+        documentId: String,
+        revision: Int,
+        authoritativeRevision: Int,
+        digest: String,
+        localPath: String,
+        publishFile: () -> Unit,
+    ): PublicationResult = withContext(Dispatchers.IO) {
+        if (revision <= 0) return@withContext PublicationResult.PersistenceFailed(
+            IllegalArgumentException("Document revision must be positive."),
+        )
+        try {
+            mutex.withLock {
+                db.withTransaction {
+                    if (authoritativeRevision > revision) {
+                        return@withTransaction PublicationResult.Superseded
+                    }
+                    val existing = db.documentPublicationDao()
+                        .find(scope.accountId, scope.vaultId, documentId)
+                    when (DocumentRevisionPolicy.decide(existing?.revision, revision, existing?.contentDigest, digest)) {
+                        PublicationDecision.Superseded -> PublicationResult.Superseded
+                        PublicationDecision.DigestConflict -> PublicationResult.DigestConflict
+                        PublicationDecision.Publish -> {
+                            publishFile()
+                            db.documentPublicationDao().upsert(
+                                DocumentPublicationEntity(
+                                    accountId = scope.accountId,
+                                    vaultId = scope.vaultId,
+                                    documentId = documentId,
+                                    revision = revision,
+                                    contentDigest = digest,
+                                    localPath = localPath,
+                                    updatedAt = clock(),
+                                ),
+                            )
+                            faults.beforeCommit("document_publish")
+                            PublicationResult.Published
+                        }
+                        PublicationDecision.Idempotent -> {
+                            if (!java.io.File(localPath).isFile) publishFile()
+                            PublicationResult.Idempotent
+                        }
+                    }
+                }
+            }
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (exc: Exception) {
+            PublicationResult.PersistenceFailed(exc)
+        }
+    }
+
     suspend fun publishedDocument(scope: OperationScope, documentId: String): DocumentPublicationEntity? =
         withContext(Dispatchers.IO) {
             db.documentPublicationDao().find(scope.accountId, scope.vaultId, documentId)
@@ -2170,7 +2557,7 @@ class VaultRepository(
                             when (
                                 val evidence = AbsentItemClassifier.classify(
                                     itemId = itemId,
-                                    legacyRecordedVersions = snapshot.metadata.itemVersions,
+                                    legacyDeletedVersions = snapshot.metadata.itemDeletedVersions,
                                     legacyLiveVersions = snapshot.metadata.itemLiveVersions,
                                     confirmedJournalDeletedVersion = journalDeletions[itemId],
                                 )
@@ -2418,7 +2805,7 @@ class VaultRepository(
                             }
                             val evidence = AbsentItemClassifier.classify(
                                 itemId = itemId,
-                                legacyRecordedVersions = snapshot.metadata.itemVersions,
+                                legacyDeletedVersions = snapshot.metadata.itemDeletedVersions,
                                 legacyLiveVersions = snapshot.metadata.itemLiveVersions,
                                 confirmedJournalDeletedVersion = journalDeletions[itemId],
                                 roomLiveVersion = maxOf(

@@ -34,7 +34,7 @@ class RemediationV4Test {
         // Last known live 10, highest observed 10, not in cache, never deleted.
         val evidence = AbsentItemClassifier.classify(
             itemId = "pw",
-            legacyRecordedVersions = mapOf("pw" to 10),
+            legacyDeletedVersions = emptyMap(),
             legacyLiveVersions = mapOf("pw" to 10),
             confirmedJournalDeletedVersion = null,
         )
@@ -45,7 +45,7 @@ class RemediationV4Test {
     fun legacyAuthenticatedTombstoneAboveLiveVersionIsDeletion() {
         val evidence = AbsentItemClassifier.classify(
             itemId = "pw",
-            legacyRecordedVersions = mapOf("pw" to 11),
+            legacyDeletedVersions = mapOf("pw" to 11),
             legacyLiveVersions = mapOf("pw" to 10),
             confirmedJournalDeletedVersion = null,
         )
@@ -56,10 +56,26 @@ class RemediationV4Test {
     }
 
     @Test
+    fun d49InterruptedEditHighWaterAboveLiveIsNeverDeletionEvidence() {
+        // The reviewer's exact case: a successful edit interrupted between the
+        // old separate item_versions and item_live_versions writes leaves
+        // versions=11, live=10. With no explicit deletion record this must be
+        // reconciliation-required so a legitimate v11 can return from the server.
+        val evidence = AbsentItemClassifier.classify(
+            itemId = "pw",
+            legacyDeletedVersions = emptyMap(),
+            legacyLiveVersions = mapOf("pw" to 10),
+            confirmedJournalDeletedVersion = null,
+            roomLiveVersion = 10,
+        )
+        assertEquals(AbsentItemEvidence.ReconciliationRequired(lastKnownLiveVersion = 10), evidence)
+    }
+
+    @Test
     fun installWithoutLiveTrackingNeverProducesDeletion() {
         val evidence = AbsentItemClassifier.classify(
             itemId = "pw",
-            legacyRecordedVersions = mapOf("pw" to 10),
+            legacyDeletedVersions = emptyMap(),
             legacyLiveVersions = emptyMap(),
             confirmedJournalDeletedVersion = null,
             roomLiveVersion = 7,
@@ -71,7 +87,7 @@ class RemediationV4Test {
     fun confirmedJournalDeletionIsDeletion() {
         val evidence = AbsentItemClassifier.classify(
             itemId = "pw",
-            legacyRecordedVersions = mapOf("pw" to 10),
+            legacyDeletedVersions = emptyMap(),
             legacyLiveVersions = mapOf("pw" to 10),
             confirmedJournalDeletedVersion = 12,
         )
@@ -85,7 +101,7 @@ class RemediationV4Test {
     fun journalVersionNotAboveLiveIsNotTrusted() {
         val evidence = AbsentItemClassifier.classify(
             itemId = "pw",
-            legacyRecordedVersions = mapOf("pw" to 10),
+            legacyDeletedVersions = emptyMap(),
             legacyLiveVersions = mapOf("pw" to 10),
             confirmedJournalDeletedVersion = 10,
         )

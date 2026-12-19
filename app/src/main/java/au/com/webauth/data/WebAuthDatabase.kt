@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DeliveryAttemptEntity::class,
         ItemVersionRecordEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class WebAuthDatabase : RoomDatabase() {
@@ -75,6 +75,21 @@ abstract class WebAuthDatabase : RoomDatabase() {
                 backfillItemVersionRecords(db, System.currentTimeMillis())
                 backfillDeliveryAttempts(db)
                 verifyBackfill(db)
+            }
+        }
+
+        /**
+         * Explicit v2 -> v3 migration (D-45): additive columns recording the
+         * user's SIGN_AGAIN decision separately from the original signing
+         * outcome, which stays RECONCILIATION_REQUIRED until evidence resolves it.
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `signing_operations` ADD COLUMN `user_decision` TEXT")
+                db.execSQL("ALTER TABLE `signing_operations` ADD COLUMN `replacement_operation` TEXT")
+                db.execSQL("ALTER TABLE `signing_operations` ADD COLUMN `decision_timestamp` INTEGER")
+                // D-22 decision #3: durable server-listing sequence boundary (not device clock).
+                db.execSQL("ALTER TABLE `deletion_operations` ADD COLUMN `listing_sequence` INTEGER NOT NULL DEFAULT 0")
             }
         }
 
@@ -198,7 +213,7 @@ abstract class WebAuthDatabase : RoomDatabase() {
                     WebAuthDatabase::class.java,
                     DATABASE_NAME,
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }

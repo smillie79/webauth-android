@@ -5,6 +5,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import au.com.webauth.data.LegacyVaultMetadataRead
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -116,64 +118,115 @@ class VaultPrefs(context: Context) {
         }
     }
 
-    fun itemVersionHighWater(itemId: String): Int = try {
-        org.json.JSONObject(prefs.getString(KEY_ITEM_VERSIONS, "{}") ?: "{}").optInt(itemId, 0)
+    /** D-53: non-blocking variant for screen callers. */
+    suspend fun noteKnownItemIdsSuspending(ids: Collection<String>) =
+        withContext(Dispatchers.IO) { noteKnownItemIds(ids) }
+
+    private fun readJsonObject(key: String): org.json.JSONObject = try {
+        org.json.JSONObject(prefs.getString(key, "{}") ?: "{}")
     } catch (_: Exception) {
-        0
+        org.json.JSONObject()
     }
 
+    fun itemVersionHighWater(itemId: String): Int = readJsonObject(KEY_ITEM_VERSIONS).optInt(itemId, 0)
+
     fun noteItemVersion(itemId: String, version: Int) {
-        val current = itemVersionHighWater(itemId)
-        if (version <= current) return
+        if (version <= itemVersionHighWater(itemId)) return
         LegacyVaultSource.mutate {
-            val obj = try {
-                org.json.JSONObject(prefs.getString(KEY_ITEM_VERSIONS, "{}") ?: "{}")
-            } catch (_: Exception) {
-                org.json.JSONObject()
+            val obj = readJsonObject(KEY_ITEM_VERSIONS)
+            if (version > obj.optInt(itemId, 0)) {
+                obj.put(itemId, version)
+                prefs.edit().putString(KEY_ITEM_VERSIONS, obj.toString()).apply()
             }
-            obj.put(itemId, version)
-            prefs.edit().putString(KEY_ITEM_VERSIONS, obj.toString()).apply()
         }
     }
 
     /** Highest version this device has successfully decrypted as a live item. */
-    fun itemLiveVersion(itemId: String): Int = try {
-        org.json.JSONObject(prefs.getString(KEY_ITEM_LIVE_VERSIONS, "{}") ?: "{}").optInt(itemId, 0)
-    } catch (_: Exception) {
-        0
-    }
+    fun itemLiveVersion(itemId: String): Int = readJsonObject(KEY_ITEM_LIVE_VERSIONS).optInt(itemId, 0)
 
     fun noteItemLiveVersion(itemId: String, version: Int) {
-        val current = itemLiveVersion(itemId)
-        if (version <= current) return
+        if (version <= itemLiveVersion(itemId)) return
         LegacyVaultSource.mutate {
-            val obj = try {
-                org.json.JSONObject(prefs.getString(KEY_ITEM_LIVE_VERSIONS, "{}") ?: "{}")
-            } catch (_: Exception) {
-                org.json.JSONObject()
+            val obj = readJsonObject(KEY_ITEM_LIVE_VERSIONS)
+            if (version > obj.optInt(itemId, 0)) {
+                obj.put(itemId, version)
+                prefs.edit().putString(KEY_ITEM_LIVE_VERSIONS, obj.toString()).apply()
             }
-            obj.put(itemId, version)
-            prefs.edit().putString(KEY_ITEM_LIVE_VERSIONS, obj.toString()).apply()
         }
     }
 
-
-    fun itemFormatIsV2(itemId: String): Boolean = try {
-        org.json.JSONObject(prefs.getString(KEY_ITEM_FORMATS, "{}") ?: "{}").optBoolean(itemId, false)
-    } catch (_: Exception) {
-        false
+    /**
+     * D-49: record an accepted live item version in ONE legacy gate acquisition
+     * and one SharedPreferences editor commit. The high-water version, live
+     * version and format flag can never be left half-updated by a process kill
+     * or interruption between separate reads/writes.
+     */
+    fun noteItemAcceptedVersion(itemId: String, version: Int, formatV2: Boolean) {
+        LegacyVaultSource.mutate {
+            val versions = readJsonObject(KEY_ITEM_VERSIONS)
+            val live = readJsonObject(KEY_ITEM_LIVE_VERSIONS)
+            val formats = readJsonObject(KEY_ITEM_FORMATS)
+            var changed = false
+            if (version > versions.optInt(itemId, 0)) {
+                versions.put(itemId, version)
+                changed = true
+            }
+            if (version > live.optInt(itemId, 0)) {
+                live.put(itemId, version)
+                changed = true
+            }
+            if (formatV2 && !formats.optBoolean(itemId, false)) {
+                formats.put(itemId, true)
+                changed = true
+            }
+            if (!changed) return@mutate
+            prefs.edit()
+                .putString(KEY_ITEM_VERSIONS, versions.toString())
+                .putString(KEY_ITEM_LIVE_VERSIONS, live.toString())
+                .putString(KEY_ITEM_FORMATS, formats.toString())
+                .apply()
+        }
     }
+
+    /** D-49: explicit authenticated deletion evidence, never inferred from version differences. */
+    fun itemDeletedVersion(itemId: String): Int =
+        readJsonObject(KEY_ITEM_DELETED_VERSIONS).optInt(itemId, 0)
+
+    /**
+     * Record an authenticated tombstone (or server-confirmed deletion) version
+     * and its high-water mark together under one gate and one editor commit.
+     */
+    fun noteItemTombstone(itemId: String, version: Int) {
+        LegacyVaultSource.mutate {
+            val versions = readJsonObject(KEY_ITEM_VERSIONS)
+            val deleted = readJsonObject(KEY_ITEM_DELETED_VERSIONS)
+            var changed = false
+            if (version > versions.optInt(itemId, 0)) {
+                versions.put(itemId, version)
+                changed = true
+            }
+            if (version > deleted.optInt(itemId, 0)) {
+                deleted.put(itemId, version)
+                changed = true
+            }
+            if (!changed) return@mutate
+            prefs.edit()
+                .putString(KEY_ITEM_VERSIONS, versions.toString())
+                .putString(KEY_ITEM_DELETED_VERSIONS, deleted.toString())
+                .apply()
+        }
+    }
+
+    fun itemFormatIsV2(itemId: String): Boolean = readJsonObject(KEY_ITEM_FORMATS).optBoolean(itemId, false)
 
     fun noteItemFormatV2(itemId: String) {
         if (itemFormatIsV2(itemId)) return
         LegacyVaultSource.mutate {
-            val obj = try {
-                org.json.JSONObject(prefs.getString(KEY_ITEM_FORMATS, "{}") ?: "{}")
-            } catch (_: Exception) {
-                org.json.JSONObject()
+            val obj = readJsonObject(KEY_ITEM_FORMATS)
+            if (!obj.optBoolean(itemId, false)) {
+                obj.put(itemId, true)
+                prefs.edit().putString(KEY_ITEM_FORMATS, obj.toString()).apply()
             }
-            obj.put(itemId, true)
-            prefs.edit().putString(KEY_ITEM_FORMATS, obj.toString()).apply()
         }
     }
 
@@ -184,12 +237,18 @@ class VaultPrefs(context: Context) {
     fun itemLiveVersions(): Map<String, Int> =
         (itemLiveVersionsResult() as? MetadataReadResult.Valid)?.value ?: emptyMap()
 
+    fun itemDeletedVersions(): Map<String, Int> =
+        (itemDeletedVersionsResult() as? MetadataReadResult.Valid)?.value ?: emptyMap()
+
     fun itemFormatsV2(): Map<String, Boolean> =
         (itemFormatsV2Result() as? MetadataReadResult.Valid)?.value ?: emptyMap()
 
     fun itemVersionsResult(): MetadataReadResult<Map<String, Int>> = readIntMapResult(KEY_ITEM_VERSIONS)
 
     fun itemLiveVersionsResult(): MetadataReadResult<Map<String, Int>> = readIntMapResult(KEY_ITEM_LIVE_VERSIONS)
+
+    fun itemDeletedVersionsResult(): MetadataReadResult<Map<String, Int>> =
+        readIntMapResult(KEY_ITEM_DELETED_VERSIONS)
 
     fun itemFormatsV2Result(): MetadataReadResult<Map<String, Boolean>> {
         val raw = prefs.getString(KEY_ITEM_FORMATS, null)
@@ -245,6 +304,7 @@ class VaultPrefs(context: Context) {
         knownItemIds = knownItemIdsResult(),
         itemVersions = itemVersionsResult(),
         itemLiveVersions = itemLiveVersionsResult(),
+        itemDeletedVersions = itemDeletedVersionsResult(),
         itemFormatsV2 = itemFormatsV2Result(),
         vaultEpoch = vaultEpochResult(),
     )
@@ -254,6 +314,10 @@ class VaultPrefs(context: Context) {
         set(value) = LegacyVaultSource.mutateAccountState {
             prefs.edit().putInt(KEY_VAULT_EPOCH, value).apply()
         }
+
+    /** D-53: non-blocking variant for screen callers. */
+    suspend fun setVaultEpochSuspending(value: Int) =
+        withContext(Dispatchers.IO) { vaultEpoch = value }
 
     /**
      * Raise the stored epoch floor. Returns false when the server reports an
@@ -285,6 +349,10 @@ class VaultPrefs(context: Context) {
     fun clearPairing() {
         LegacyVaultSource.clear { prefs.edit().clear().apply() }
     }
+
+    /** D-53: non-blocking variant for screen callers. */
+    suspend fun clearPairingSuspending() =
+        withContext(Dispatchers.IO) { clearPairing() }
 
     private fun encrypt(value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -339,6 +407,7 @@ class VaultPrefs(context: Context) {
         private const val KEY_VAULT_EPOCH = "vault_epoch"
         private const val KEY_ITEM_VERSIONS = "item_versions"
         private const val KEY_ITEM_LIVE_VERSIONS = "item_live_versions"
+        private const val KEY_ITEM_DELETED_VERSIONS = "item_deleted_versions"
         private const val KEY_ITEM_FORMATS = "item_formats"
         private const val KEY_KNOWN_ITEM_IDS = "known_item_ids"
         private const val KEY_EMAIL = "email"

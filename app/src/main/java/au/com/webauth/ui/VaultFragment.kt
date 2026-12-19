@@ -61,7 +61,7 @@ import kotlinx.coroutines.withContext
 
 class VaultFragment : Fragment() {
 
-    private enum class State { LOADING, PAIR, CREATE, UNLOCK, VAULT }
+    private enum class State { LOADING, PAIR, CREATE, UNLOCK, VAULT, RECOVERY }
 
     private lateinit var prefs: VaultPrefs
     private lateinit var stateHost: FrameLayout
@@ -213,7 +213,8 @@ class VaultFragment : Fragment() {
                 }
                 if (!isAdded) return@launch
                 val previousEpoch = prefs.vaultEpoch
-                if (!prefs.adoptVaultEpoch(account.vaultEpoch)) {
+                // D-53: guarded epoch write waits on IO, never the UI thread.
+                if (!withContext(Dispatchers.IO) { prefs.adoptVaultEpoch(account.vaultEpoch) }) {
                     // A server older than this device's stored floor is a
                     // rollback, not a legitimate state change.
                     prefs.clearBiometricMaterial()
@@ -574,7 +575,7 @@ class VaultFragment : Fragment() {
                     UnlockFlowPolicy.AfterUnlockResult.REPLACE_STALE_SESSION -> VaultSession.lock()
                     UnlockFlowPolicy.AfterUnlockResult.ADOPT -> Unit
                 }
-                if (!prefs.adoptVaultEpoch(result.third)) {
+                if (!withContext(Dispatchers.IO) { prefs.adoptVaultEpoch(result.third) }) {
                     result.first.fill(0)
                     result.second.fill(0)
                     restoreControls("The server reported an older vault epoch. Unlock refused.")
@@ -774,8 +775,9 @@ class VaultFragment : Fragment() {
                 val mode = store.resolveModeOrNull(key)
                 if (mode == null) {
                     if (isStale()) return@launch
-                    statusView?.setTextColor(Palette.RED)
-                    statusView?.text = "The local vault database could not be opened. Lock and unlock to retry."
+                    // D-50/D-51: fail closed with a recovery screen; never guess
+                    // legacy when the database or authority record is unreadable.
+                    showStorageRecovery()
                     return@launch
                 }
                 if (allItems.isEmpty()) {
@@ -826,7 +828,13 @@ class VaultFragment : Fragment() {
                 }
                 // Rollback/truncation bookkeeping lives with the authoritative store.
                 val books = store.bookkeeping(mode)
-                val listingRequestedAt = System.currentTimeMillis()
+                // D-22 decision #3: persist a monotonic listing boundary before
+                // the network fetch; never use the device wall clock.
+                val listingSequence = if (mode is StorageMode.Room) {
+                    store.repository.beginServerListing(mode.scope)
+                } else {
+                    0L
+                }
                 val remote = withContext(Dispatchers.IO) { VaultApi.listItems(token) }
                 if (isStale()) return@launch
                 var truncationIssue = false
@@ -840,34 +848,38 @@ class VaultFragment : Fragment() {
                 }
                 // A real deletion increments the version and, from 1.11.3, carries
                 // an encrypted tombstone that authenticates the delete.
-                for (item in remote) {
-                    if (!item.deleted) continue
-                    val lastLive = books.itemLiveVersion(item.id)
-                    val authenticated = try {
-                        if (item.format < 2 || item.ciphertext.isEmpty()) {
-                            // Legacy tombstone: no verifiable ciphertext.
-                            true
-                        } else {
-                            val decrypted = VaultCrypto.decryptItemWithFormat(
-                                key,
-                                item.id,
-                                item.type,
-                                item.version,
-                                item.ciphertext,
-                                item.nonce,
-                                allowLegacyV1 = false,
-                            )
-                            decrypted.format == 2 &&
-                                org.json.JSONObject(decrypted.plaintext).optBoolean("deleted", false)
+                withContext(Dispatchers.Default) {
+                    for (item in remote) {
+                        if (!item.deleted) continue
+                        val lastLive = books.itemLiveVersion(item.id)
+                        val authenticated = try {
+                            if (item.format < 2 || item.ciphertext.isEmpty()) {
+                                // Legacy tombstone: no verifiable ciphertext.
+                                true
+                            } else {
+                                val decrypted = VaultCrypto.decryptItemWithFormat(
+                                    key,
+                                    item.id,
+                                    item.type,
+                                    item.version,
+                                    item.ciphertext,
+                                    item.nonce,
+                                    allowLegacyV1 = false,
+                                )
+                                decrypted.format == 2 &&
+                                    org.json.JSONObject(decrypted.plaintext).optBoolean("deleted", false)
+                            }
+                        } catch (_: Exception) {
+                            false
                         }
-                    } catch (_: Exception) {
-                        false
-                    }
-                    if (!authenticated || VaultSyncPolicy.tombstoneIsInjection(lastLive, item.version)) {
-                        tombstoneIssue = true
-                    } else {
-                        books.noteItemVersion(item.id, item.version)
-                        authenticatedTombstones[item.id] = item.version
+                        if (!authenticated || VaultSyncPolicy.tombstoneIsInjection(lastLive, item.version)) {
+                            tombstoneIssue = true
+                        } else {
+                            // D-49: explicit authenticated deletion evidence, written
+                            // atomically with the high-water version under one gate.
+                            books.noteItemTombstone(item.id, item.version)
+                            authenticatedTombstones[item.id] = item.version
+                        }
                     }
                 }
                 if (isStale()) return@launch
@@ -900,11 +912,8 @@ class VaultFragment : Fragment() {
                                 item.nonce,
                                 allowLegacyV1 = !books.itemFormatIsV2(item.id),
                             )
-                            if (decryptedItem.format == 2) {
-                                books.noteItemFormatV2(item.id)
-                            }
-                            books.noteItemVersion(item.id, item.version)
-                            books.noteItemLiveVersion(item.id, item.version)
+                            // D-49: live/high-water/format are one atomic update.
+                            books.noteItemAcceptedVersion(item.id, item.version, decryptedItem.format == 2)
                             formats[item.id] = decryptedItem.format
                             VaultItem.fromJson(item.id, item.version, decryptedItem.plaintext)
                         } catch (_: Exception) {
@@ -951,9 +960,7 @@ class VaultFragment : Fragment() {
                             if (!VaultSession.isCurrent(generation) ||
                                 cacheGate.currentRevision() != cacheRevision
                             ) break
-                            books.noteItemVersion(item.id, newVersion)
-                            books.noteItemLiveVersion(item.id, newVersion)
-                            books.noteItemFormatV2(item.id)
+                            books.noteItemAcceptedVersion(item.id, newVersion, formatV2 = true)
                             migrated++
                             result.add(item.copy(version = newVersion))
                         } catch (_: Exception) {
@@ -1004,9 +1011,12 @@ class VaultFragment : Fragment() {
                         // A delete/refresh invalidated this sync while the cache save
                         // was queued or running; its newer cache write must win.
                         if (isStale()) return@launch
-                        books.noteKnownItemIds(remoteLiveIds)
+                        withContext(Dispatchers.IO) { books.noteKnownItemIds(remoteLiveIds) }
                         // D-22: only after the latest legacy cache is saved can the
                         // final cutover capture it (no-op unless ROOM_CUTOVER_ENABLED).
+                        // D-53: tell the user why storage work is briefly paused; all
+                        // guarded legacy writes run off the UI thread.
+                        statusView?.text = "Upgrading local storage…"
                         storageNote = try {
                             when (val cutover = store.maybeCutover(key)) {
                                 null -> null
@@ -1029,7 +1039,7 @@ class VaultFragment : Fragment() {
                                 vaultKey = key,
                                 liveServerItems = migratedItems.associateBy { it.id },
                                 authenticatedTombstones = authenticatedTombstones,
-                                listingRequestedAt = listingRequestedAt,
+                                listingSequence = listingSequence,
                             )
                             roomCommit = store.repository.commitServerSync(
                                 scope = mode.scope,
@@ -1172,24 +1182,33 @@ class VaultFragment : Fragment() {
                 // D-22: with Room authoritative, deletes go through the durable journal.
                 val store = VaultStore(appContext)
                 val mode = store.resolveModeOrNull(operation.vaultKey)
-                    ?: throw IllegalStateException("The local vault database could not be opened.")
+                    ?: run {
+                        showStorageRecovery()
+                        return@launch
+                    }
                 if (mode is StorageMode.Room) {
                     deleteItemViaRoom(store, mode, token, operation, item)
                     return@launch
                 }
                 val newVersion = withContext(Dispatchers.IO) {
                     check(VaultSession.isCurrent(operation.generation)) { "Vault locked." }
+                    val operationId = java.util.UUID.randomUUID().toString()
+                    val payloadHash = VaultCrypto.sha256(
+                        "legacy-delete:${item.id}:${item.type}:${item.version}".toByteArray(Charsets.UTF_8),
+                    )
                     VaultApi.deleteItem(
                         token,
                         item.id,
                         item.type,
                         item.version,
+                        operationId,
+                        payloadHash,
                         operation.vaultKey,
                         operation.epoch,
                     )
                 }
                 if (!isAdded || !VaultSession.isCurrent(operation.generation)) return@launch
-                prefs.noteItemVersion(item.id, newVersion)
+                withContext(Dispatchers.IO) { prefs.noteItemTombstone(item.id, newVersion) }
                 val remaining = VaultCachePolicy.withoutItem(allItems, item.id)
                 allItems = remaining
                 filterItems()
@@ -1240,7 +1259,7 @@ class VaultFragment : Fragment() {
         item: VaultItem,
     ) {
         check(VaultSession.isCurrent(operation.generation)) { "Vault locked." }
-        val result = store.repository.deleteItemDurably(mode.scope, item) {
+        val result = store.repository.deleteItemDurably(mode.scope, item) { operationId, payloadHash ->
             withContext(Dispatchers.IO) {
                 check(VaultSession.isCurrent(operation.generation)) { "Vault locked." }
                 VaultApi.deleteItem(
@@ -1248,6 +1267,8 @@ class VaultFragment : Fragment() {
                     item.id,
                     item.type,
                     item.version,
+                    operationId,
+                    payloadHash,
                     operation.vaultKey,
                     operation.epoch,
                 )
@@ -1259,6 +1280,16 @@ class VaultFragment : Fragment() {
         filterItems()
         when (result) {
             is VaultRepository.DurableDeleteResult.Deleted -> refreshItems()
+            is VaultRepository.DurableDeleteResult.ServerAcceptedPersistencePending -> {
+                // D-46: server accepted; local finalization is pending and will
+                // retry on the next sync. Do not claim the delete is complete.
+                statusView?.setTextColor(Palette.RED)
+                statusView?.text = "${result.message} It will retry on the next sync."
+            }
+            is VaultRepository.DurableDeleteResult.LocalPersistencePending -> {
+                statusView?.setTextColor(Palette.RED)
+                statusView?.text = result.message
+            }
             is VaultRepository.DurableDeleteResult.Rejected -> android.widget.Toast.makeText(
                 requireContext(),
                 "Not deleted: ${result.message}",
@@ -1456,6 +1487,62 @@ class VaultFragment : Fragment() {
             ViewGroup.LayoutParams.MATCH_PARENT,
         ))
     }
+    /**
+     * D-50/D-51 recovery screen: shown when the local database or its storage
+     * authority record cannot be read. No writes are attempted from here, and
+     * the legacy store is deliberately not offered as a fallback.
+     */
+    private fun showStorageRecovery() {
+        if (!isAdded) return
+        state = State.RECOVERY
+        val context = requireContext()
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(context.dp(28), context.dp(28), context.dp(28), context.dp(28))
+        }
+        column.addView(context.icon(R.drawable.ic_info, 44, Palette.GOLD))
+        column.addView(context.text("Local storage unavailable", 20f, Palette.PARCHMENT, bold = true, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14) }
+        })
+        column.addView(context.text(
+            "WebAuth could not read its local vault database, so it has stopped rather than " +
+                "write to an old local store. Your server vault has not been changed. Retry after " +
+                "unlocking, or lock and unlock again.",
+            14f,
+            Palette.SLATE,
+            gravity = Gravity.CENTER,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(10) }
+        })
+        column.addView(context.primaryButton("Retry", R.drawable.ic_refresh) { loadAccount() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(22) }
+        })
+        column.addView(context.textLink("Lock vault", Palette.SLATE) {
+            lockVault()
+            showUnlock()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14) }
+        })
+        stateHost.removeAllViews()
+        stateHost.addView(column, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+    }
+
     override fun onDestroyView() {
         cacheGate.invalidate()
         syncJob?.cancel()

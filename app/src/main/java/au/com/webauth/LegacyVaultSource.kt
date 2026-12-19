@@ -1,5 +1,7 @@
 package au.com.webauth
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -69,6 +71,23 @@ object LegacyVaultSource {
     fun <T> read(block: () -> T): Pair<Long, T> = lock.withLock {
         revision to block()
     }
+
+    // D-53: suspending interface for UI/screen callers. The blocking gate wait
+    // happens on Dispatchers.IO, so a held cutover can never freeze the main
+    // thread for up to writeWaitMillis.
+    suspend fun <T> readSuspending(block: () -> T): Pair<Long, T> =
+        withContext(Dispatchers.IO) { read(block) }
+
+    suspend fun <T> mutateSuspending(block: () -> T): T =
+        withContext(Dispatchers.IO) { mutate(block) }
+
+    suspend fun <T> clearSuspending(block: () -> T): T =
+        withContext(Dispatchers.IO) { clear(block) }
+
+    suspend fun <T> mutateAccountStateSuspending(block: () -> T): T =
+        withContext(Dispatchers.IO) { mutateAccountState(block) }
+
+    fun isCutoverActive(): Boolean = activeCutover != null
 
     fun <T> mutate(block: () -> T): T = lock.withLock {
         awaitNoCutoverLocked()

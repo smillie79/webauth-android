@@ -62,11 +62,28 @@ data class PriorSigning(
     val documentId: String?,
     val createdAt: Long,
 ) {
-    /** The server definitely produced a signature (or acknowledged and returned 2xx). */
-    val definitelySigned: Boolean get() = state == "SIGNED" || state == "PROCESSING"
+    /**
+     * D-48: only a completed SIGNED record is evidence of a signature.
+     * PROCESSING (including "result metadata missing") has no verified result
+     * and must be presented as uncertain, not as already signed.
+     */
+    val definitelySigned: Boolean get() = state == "SIGNED"
 }
 
 /** Same policy as deletion: only a definite refusal is a definite failure. */
 object SigningFailurePolicy {
     fun isDefinitiveRefusal(status: Int): Boolean = DeletionFailurePolicy.isDefinitiveRefusal(status)
+}
+
+/** D-48: UI wording chosen strictly from the evidence the server returned. */
+object SigningOutcomeMessages {
+    const val ACCEPTED_AWAITING_CONFIRMATION = "Signing request accepted. Awaiting confirmation."
+
+    fun signed(emailed: Boolean?): String = when (emailed) {
+        true -> "Signed. A copy was emailed to you."
+        false -> "Signed. Email delivery failed; use Download."
+        null -> "Signed. Delivery status unavailable; use Download."
+    }
+
+    fun acceptedWithoutResult(): String = "$ACCEPTED_AWAITING_CONFIRMATION Refreshing your documents…"
 }

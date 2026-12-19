@@ -55,6 +55,7 @@ class LegacyVaultMigrationTest {
             knownItemIds = setOf("b", "a"),
             itemVersions = mapOf("z" to 3, "a" to 7),
             itemLiveVersions = mapOf("a" to 6, "z" to 2),
+            itemDeletedVersions = mapOf("d" to 9, "a" to 8),
             itemFormatsV2 = mapOf("z" to false, "a" to true),
             vaultEpoch = 12,
             absentMetadataKeys = setOf("vault_epoch"),
@@ -63,6 +64,7 @@ class LegacyVaultMigrationTest {
         assertEquals("[\"a\",\"b\"]", encoded["known_item_ids"])
         assertEquals("{\"a\":7,\"z\":3}", encoded["item_versions"])
         assertEquals("{\"a\":6,\"z\":2}", encoded["item_live_versions"])
+        assertEquals("{\"a\":8,\"d\":9}", encoded["item_deleted_versions"])
         assertEquals("{\"a\":true,\"z\":false}", encoded["item_formats_v2"])
         assertEquals("12", encoded["vault_epoch"])
         assertEquals("[\"vault_epoch\"]", encoded["absent_metadata_keys"])
@@ -71,6 +73,7 @@ class LegacyVaultMigrationTest {
             knownItemIds = setOf("b", "a"),
             itemVersions = mapOf("a" to 7, "z" to 3),
             itemLiveVersions = mapOf("z" to 2, "a" to 6),
+            itemDeletedVersions = mapOf("a" to 8, "d" to 9),
             itemFormatsV2 = mapOf("a" to true, "z" to false),
             vaultEpoch = 12,
             absentMetadataKeys = setOf("vault_epoch"),
@@ -88,6 +91,10 @@ class LegacyVaultMigrationTest {
         assertEquals(
             MetadataReadResult.Valid(metadata.itemLiveVersions),
             LegacyMetadataCodec.decodeIntMap(encoded["item_live_versions"]),
+        )
+        assertEquals(
+            MetadataReadResult.Valid(metadata.itemDeletedVersions),
+            LegacyMetadataCodec.decodeIntMap(encoded["item_deleted_versions"]),
         )
         assertEquals(
             MetadataReadResult.Valid(metadata.itemFormatsV2),
@@ -127,6 +134,7 @@ class LegacyVaultMigrationTest {
             knownItemIds = MetadataReadResult.Valid(emptySet()),
             itemVersions = MetadataReadResult.Valid(emptyMap()),
             itemLiveVersions = MetadataReadResult.Valid(emptyMap()),
+            itemDeletedVersions = MetadataReadResult.Valid(emptyMap()),
             itemFormatsV2 = MetadataReadResult.Valid(emptyMap()),
             vaultEpoch = MetadataReadResult.Valid(0),
         )
@@ -138,13 +146,17 @@ class LegacyVaultMigrationTest {
             knownItemIds = MetadataReadResult.Absent,
             itemVersions = MetadataReadResult.Absent,
             itemLiveVersions = MetadataReadResult.Absent,
+            itemDeletedVersions = MetadataReadResult.Absent,
             itemFormatsV2 = MetadataReadResult.Absent,
             vaultEpoch = MetadataReadResult.Absent,
         )
         val resolved = absent.toMetadataOrNull()
         assertNotNull(resolved)
         assertEquals(
-            setOf("known_item_ids", "item_versions", "item_live_versions", "item_formats_v2", "vault_epoch"),
+            setOf(
+                "known_item_ids", "item_versions", "item_live_versions",
+                "item_deleted_versions", "item_formats_v2", "vault_epoch",
+            ),
             resolved!!.absentMetadataKeys,
         )
 

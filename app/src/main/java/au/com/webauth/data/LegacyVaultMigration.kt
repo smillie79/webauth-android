@@ -27,6 +27,8 @@ data class LegacyVaultMetadata(
     val knownItemIds: Set<String> = emptySet(),
     val itemVersions: Map<String, Int> = emptyMap(),
     val itemLiveVersions: Map<String, Int> = emptyMap(),
+    /** D-49: explicit authenticated tombstone versions; never inferred from the high-water map. */
+    val itemDeletedVersions: Map<String, Int> = emptyMap(),
     val itemFormatsV2: Map<String, Boolean> = emptyMap(),
     val vaultEpoch: Int = 0,
     val absentMetadataKeys: Set<String> = emptySet(),
@@ -40,6 +42,7 @@ data class LegacyVaultMetadataRead(
     val knownItemIds: MetadataReadResult<Set<String>>,
     val itemVersions: MetadataReadResult<Map<String, Int>>,
     val itemLiveVersions: MetadataReadResult<Map<String, Int>>,
+    val itemDeletedVersions: MetadataReadResult<Map<String, Int>>,
     val itemFormatsV2: MetadataReadResult<Map<String, Boolean>>,
     val vaultEpoch: MetadataReadResult<Int>,
 ) {
@@ -47,6 +50,7 @@ data class LegacyVaultMetadataRead(
         (knownItemIds as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
         (itemVersions as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
         (itemLiveVersions as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
+        (itemDeletedVersions as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
         (itemFormatsV2 as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
         (vaultEpoch as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
     }
@@ -75,12 +79,14 @@ data class LegacyVaultMetadataRead(
         val known = resolve(LegacyMigrationMetadata.KNOWN_ITEM_IDS, knownItemIds, emptySet())
         val versions = resolve(LegacyMigrationMetadata.ITEM_VERSIONS, itemVersions, emptyMap())
         val live = resolve(LegacyMigrationMetadata.ITEM_LIVE_VERSIONS, itemLiveVersions, emptyMap())
+        val deleted = resolve(LegacyMigrationMetadata.ITEM_DELETED_VERSIONS, itemDeletedVersions, emptyMap())
         val formats = resolve(LegacyMigrationMetadata.ITEM_FORMATS_V2, itemFormatsV2, emptyMap())
         val epoch = resolve(LegacyMigrationMetadata.VAULT_EPOCH, vaultEpoch, 0)
         return LegacyVaultMetadata(
             knownItemIds = known,
             itemVersions = versions,
             itemLiveVersions = live,
+            itemDeletedVersions = deleted,
             itemFormatsV2 = formats,
             vaultEpoch = epoch,
             absentMetadataKeys = absent,
@@ -143,6 +149,8 @@ object LegacyMigrationMetadata {
     const val KNOWN_ITEM_IDS = "known_item_ids"
     const val ITEM_VERSIONS = "item_versions"
     const val ITEM_LIVE_VERSIONS = "item_live_versions"
+    /** D-49: only authenticated tombstones (never an inferred high-water difference). */
+    const val ITEM_DELETED_VERSIONS = "item_deleted_versions"
     const val ITEM_FORMATS_V2 = "item_formats_v2"
     const val VAULT_EPOCH = "vault_epoch"
     const val ABSENT_METADATA_KEYS = "absent_metadata_keys"
@@ -162,6 +170,7 @@ object LegacyMetadataCodec {
         LegacyMigrationMetadata.KNOWN_ITEM_IDS to encodeStringSet(metadata.knownItemIds),
         LegacyMigrationMetadata.ITEM_VERSIONS to encodeIntMap(metadata.itemVersions),
         LegacyMigrationMetadata.ITEM_LIVE_VERSIONS to encodeIntMap(metadata.itemLiveVersions),
+        LegacyMigrationMetadata.ITEM_DELETED_VERSIONS to encodeIntMap(metadata.itemDeletedVersions),
         LegacyMigrationMetadata.ITEM_FORMATS_V2 to encodeBooleanMap(metadata.itemFormatsV2),
         LegacyMigrationMetadata.VAULT_EPOCH to metadata.vaultEpoch.toString(),
         LegacyMigrationMetadata.ABSENT_METADATA_KEYS to encodeStringSet(metadata.absentMetadataKeys),
@@ -263,6 +272,7 @@ object LegacySnapshotDigest {
         field("meta.known", meta.knownItemIds.sorted().joinToString("\u0000"))
         field("meta.versions", meta.itemVersions.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" })
         field("meta.live", meta.itemLiveVersions.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" })
+        field("meta.deleted", meta.itemDeletedVersions.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" })
         field("meta.formats", meta.itemFormatsV2.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" })
         field("meta.epoch", meta.vaultEpoch.toString())
         field("meta.absent", meta.absentMetadataKeys.sorted().joinToString("\u0000"))

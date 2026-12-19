@@ -57,6 +57,10 @@ interface SigningOperationDao {
     @Query("SELECT * FROM signing_operations WHERE account_id = :accountId AND vault_id = :vaultId ORDER BY created_at")
     suspend fun forScope(accountId: String, vaultId: String): List<SigningOperationEntity>
 
+    /** Q-7/D-52: move pre-account-scope development signing records onto signing:v1. */
+    @Query("UPDATE signing_operations SET vault_id = :targetVaultId WHERE account_id = :accountId AND vault_id != :targetVaultId")
+    suspend fun migrateScopesToAccount(accountId: String, targetVaultId: String): Int
+
     @Upsert
     suspend fun upsert(operation: SigningOperationEntity)
 

@@ -74,11 +74,25 @@ class D22SigningJournalTest {
     }
 
     @Test
-    fun processingAndSignedCountAsDefinitelySigned() {
+    fun onlySignedIsDefinitelySignedD48() {
         assertTrue(PriorSigning("a", "SIGNED", "d", 1).definitelySigned)
-        assertTrue(PriorSigning("a", "PROCESSING", null, 1).definitelySigned)
+        // D-48: PROCESSING (including result-metadata-missing) is awaiting
+        // confirmation, not evidence that a signature exists.
+        assertFalse(PriorSigning("a", "PROCESSING", null, 1).definitelySigned)
         assertFalse(PriorSigning("a", "RECONCILIATION_REQUIRED", null, 1).definitelySigned)
         assertFalse(PriorSigning("a", "PREPARED", null, 1).definitelySigned)
+    }
+
+    @Test
+    fun outcomeMessagesMatchServerEvidenceD48() {
+        assertEquals("Signed. A copy was emailed to you.", au.com.webauth.data.SigningOutcomeMessages.signed(true))
+        assertEquals("Signed. Email delivery failed; use Download.", au.com.webauth.data.SigningOutcomeMessages.signed(false))
+        assertEquals("Signed. Delivery status unavailable; use Download.", au.com.webauth.data.SigningOutcomeMessages.signed(null))
+        assertTrue(
+            au.com.webauth.data.SigningOutcomeMessages.ACCEPTED_AWAITING_CONFIRMATION
+                .startsWith("Signing request accepted. Awaiting confirmation."),
+        )
+        assertFalse(au.com.webauth.data.SigningOutcomeMessages.acceptedWithoutResult().startsWith("Signed"))
     }
 
     // ---- Q-7: signing records belong to the account, not the vault key ----

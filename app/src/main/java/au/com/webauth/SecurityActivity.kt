@@ -259,6 +259,7 @@ class SecurityActivity : AppCompatActivity() {
                     var newRecoveryCode: String? = null
                     var wrapped: CipherResult? = null
                     var handedOff = false
+                    var cleanupPending = false
                     try {
                         val account = withContext(Dispatchers.IO) { VaultApi.getAccount(currentToken) }
                         val remote = withContext(Dispatchers.IO) { VaultApi.listItems(currentToken) }
@@ -344,27 +345,41 @@ class SecurityActivity : AppCompatActivity() {
                         VaultSession.vaultEpoch = epoch
                         currentVaultKey.fill(0)
                         try {
-                            prefs.vaultEpoch = epoch
-                            prefs.clearBiometricMaterial()
-                            BiometricVault.resetKey()
-                            VaultCache(this@SecurityActivity).clear()
-                            vaultStore.forgetScopeQuietly(oldScope)
+                            // D-44/D-53: guarded preference writes and cleanup run
+                            // off the UI thread; cleanup failures are queued durably.
+                            cleanupPending = !withContext(Dispatchers.IO) {
+                                prefs.setVaultEpochSuspending(epoch)
+                                prefs.clearBiometricMaterial()
+                                BiometricVault.resetKey()
+                                VaultCache(this@SecurityActivity).clear()
+                                vaultStore.forgetScopeDurably(oldScope)
+                            }
                         } catch (_: Exception) {
-                            // The rotation is committed. A cleanup failure must
-                            // never be reported as a failed rotation.
+                            // The rotation is committed. A local cleanup failure
+                            // must never be reported as a failed rotation, but it
+                            // is queued for retry by forgetScopeDurably.
+                            cleanupPending = true
                         }
                         if (newRecoveryCode != null) {
                             prefs.hasRecovery = true
                             VaultSession.lastRecoveryCode = newRecoveryCode
                             android.widget.Toast.makeText(
                                 this@SecurityActivity,
-                                "Vault key rotated and replacement recovery kit installed.",
+                                if (cleanupPending) {
+                                    "Vault key rotated and replacement recovery kit installed. Local cleanup will retry."
+                                } else {
+                                    "Vault key rotated and replacement recovery kit installed."
+                                },
                                 android.widget.Toast.LENGTH_LONG,
                             ).show()
                         } else {
                             android.widget.Toast.makeText(
                                 this@SecurityActivity,
-                                "Vault key rotated.",
+                                if (cleanupPending) {
+                                    "Vault key rotated. Local cleanup will retry."
+                                } else {
+                                    "Vault key rotated."
+                                },
                                 android.widget.Toast.LENGTH_LONG,
                             ).show()
                         }
@@ -403,9 +418,12 @@ class SecurityActivity : AppCompatActivity() {
                                 // locked session; the next unlock fetches the
                                 // committed epoch.
                                 failedKey.fill(0)
-                                prefs.adoptVaultEpoch(accountAfter.vaultEpoch)
-                                prefs.clearBiometricMaterial()
-                                runCatching { BiometricVault.resetKey() }
+                                withContext(Dispatchers.IO) {
+                                    prefs.adoptVaultEpoch(accountAfter.vaultEpoch)
+                                    prefs.clearBiometricMaterial()
+                                    runCatching { BiometricVault.resetKey() }
+                                    vaultStore.forgetScopeDurably(oldScope)
+                                }
                                 if (newRecoveryCode != null) prefs.hasRecovery = true
                                 android.widget.Toast.makeText(
                                     this@SecurityActivity,
@@ -417,12 +435,14 @@ class SecurityActivity : AppCompatActivity() {
                                 VaultSession.vaultEpoch = accountAfter.vaultEpoch
                                 newVaultKey = null
                                 currentVaultKey.fill(0)
-                                runCatching {
-                                    prefs.vaultEpoch = accountAfter.vaultEpoch
-                                    prefs.clearBiometricMaterial()
-                                    BiometricVault.resetKey()
-                                    VaultCache(this@SecurityActivity).clear()
-                                    vaultStore.forgetScopeQuietly(oldScope)
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        prefs.setVaultEpochSuspending(accountAfter.vaultEpoch)
+                                        prefs.clearBiometricMaterial()
+                                        BiometricVault.resetKey()
+                                        VaultCache(this@SecurityActivity).clear()
+                                        vaultStore.forgetScopeDurably(oldScope)
+                                    }
                                 }
                                 if (newRecoveryCode != null) {
                                     prefs.hasRecovery = true
@@ -526,14 +546,26 @@ class SecurityActivity : AppCompatActivity() {
                         }
                         check(deleted) { "Could not delete the account." }
                         VaultSession.clear()
-                        VaultCache(this@SecurityActivity).clear()
-                        VaultStore(this@SecurityActivity).forgetAccountQuietly(prefs.email)
-                        // The identity shared with Comsend belongs to the deleted
-                        // account; stop sharing it (IdentityService also refuses
-                        // while unpaired).
-                        ServiceIdentityStore(this@SecurityActivity).clear()
-                        prefs.clearPairing()
-                        android.widget.Toast.makeText(this@SecurityActivity, "Vault account deleted.", android.widget.Toast.LENGTH_LONG).show()
+                        val accountEmail = prefs.email
+                        val cleanupDone = withContext(Dispatchers.IO) {
+                            VaultCache(this@SecurityActivity).clear()
+                            val ok = VaultStore(this@SecurityActivity).forgetAccountDurably(accountEmail)
+                            // The identity shared with Comsend belongs to the deleted
+                            // account; stop sharing it (IdentityService also refuses
+                            // while unpaired).
+                            ServiceIdentityStore(this@SecurityActivity).clear()
+                            prefs.clearPairingSuspending()
+                            ok
+                        }
+                        android.widget.Toast.makeText(
+                            this@SecurityActivity,
+                            if (cleanupDone) {
+                                "Vault account deleted."
+                            } else {
+                                "Vault account deleted. Local cleanup will retry automatically."
+                            },
+                            android.widget.Toast.LENGTH_LONG,
+                        ).show()
                         finish()
                     } catch (exc: Exception) {
                         android.widget.Toast.makeText(this@SecurityActivity, exc.message ?: "Could not delete the account.", android.widget.Toast.LENGTH_LONG).show()

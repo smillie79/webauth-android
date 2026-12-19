@@ -4,13 +4,16 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import au.com.webauth.data.ConsistencyFaults
 import au.com.webauth.data.DeliveryAttemptEntity
 import au.com.webauth.data.DocumentPublicationEntity
 import au.com.webauth.data.LegacyMigrationMetadata
+import au.com.webauth.data.PendingCleanupStore
 import au.com.webauth.data.SigningOperationEntity
 import au.com.webauth.data.SyncMetadataEntity
 import au.com.webauth.data.VaultRepository
 import au.com.webauth.data.VaultScopeIdentity
+import au.com.webauth.data.VaultStore
 import au.com.webauth.data.WebAuthDatabase
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -21,6 +24,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.io.IOException
 import java.util.UUID
 
@@ -44,8 +48,10 @@ class D22RoomPathInstrumentedTest {
         dbName = "webauth-d22-${UUID.randomUUID()}.db"
         context.deleteDatabase(dbName)
         db = Room.databaseBuilder(context, WebAuthDatabase::class.java, dbName)
-            .addMigrations(WebAuthDatabase.MIGRATION_1_2)
+            .addMigrations(WebAuthDatabase.MIGRATION_1_2, WebAuthDatabase.MIGRATION_2_3)
             .build()
+        context.getSharedPreferences("webauth_pending_cleanup", Context.MODE_PRIVATE)
+            .edit().clear().commit()
         repo = VaultRepository(db, clock = { System.currentTimeMillis() })
         // A Room-native scope: the same path a new key takes after cutover.
         LegacyVaultSource.markRetired()
@@ -54,8 +60,10 @@ class D22RoomPathInstrumentedTest {
 
     @After
     fun tearDown() {
-        db.close()
+        runCatching { db.close() }
         context.deleteDatabase(dbName)
+        context.getSharedPreferences("webauth_pending_cleanup", Context.MODE_PRIVATE)
+            .edit().clear().commit()
         LegacyVaultSource.resetForTest()
     }
 
@@ -66,13 +74,90 @@ class D22RoomPathInstrumentedTest {
 
     private suspend fun visibleIds() = repo.eligibleVaultItems(scope, vaultKey).map { it.id }.toSet()
 
+    @Test
+    fun d44FailedCleanupQueuesDurablyAndRetriesOnNextPass() = runBlocking {
+        commit(listOf(item("a", 1)))
+        val queue = PendingCleanupStore(context)
+        // A failure (e.g. DB unavailable) leaves the account/scope queued.
+        queue.enqueueAccount(scope.accountId)
+        queue.enqueueScope(scope)
+        val reopenedQueue = PendingCleanupStore(context)
+        assertTrue(scope.accountId in reopenedQueue.accounts())
+        assertEquals(listOf(scope), reopenedQueue.scopes())
+
+        VaultStore(context, repo).retryPendingCleanups()
+
+        assertTrue(reopenedQueue.accounts().isEmpty())
+        assertTrue(reopenedQueue.scopes().isEmpty())
+        assertTrue(db.vaultItemDao().forScope(scope.accountId, scope.vaultId).isEmpty())
+    }
+
+    @Test
+    fun d44ClosedDatabaseCleanupFailureIsReportedAndQueued() = runBlocking {
+        commit(listOf(item("a", 1)))
+        db.close()
+        val store = VaultStore(context, repo)
+        assertFalse(store.forgetAccountDurably(scope.accountId))
+        assertTrue(scope.accountId in PendingCleanupStore(context).accounts())
+    }
+
+    @Test
+    fun d26PublishDownloadedDocumentIsRevisionGuarded() = runBlocking {
+        val dir = File(context.cacheDir, "d26-${UUID.randomUUID()}").apply { mkdirs() }
+        try {
+            val finalFile = File(dir, "doc.pdf").apply { writeText("revision-12") }
+            var publishCalls = 0
+            val first = repo.publishDownloadedDocument(
+                scope = scope,
+                documentId = "doc-1",
+                revision = 12,
+                authoritativeRevision = 12,
+                digest = "digest-12",
+                localPath = finalFile.path,
+            ) {
+                publishCalls++
+                finalFile.writeText("revision-12")
+            }
+            assertEquals(VaultRepository.PublicationResult.Published, first)
+
+            // An older revision finishing later is superseded and cannot replace the file.
+            val older = repo.publishDownloadedDocument(
+                scope, "doc-1", 11, 12, "digest-11", finalFile.path,
+            ) {
+                publishCalls++
+                finalFile.writeText("revision-11")
+            }
+            assertEquals(VaultRepository.PublicationResult.Superseded, older)
+            assertEquals("revision-12", finalFile.readText())
+
+            // Same revision with a different digest is a conflict, never an overwrite.
+            val conflict = repo.publishDownloadedDocument(
+                scope, "doc-1", 12, 12, "other-digest", finalFile.path,
+            ) {
+                publishCalls++
+                finalFile.writeText("tampered")
+            }
+            assertEquals(VaultRepository.PublicationResult.DigestConflict, conflict)
+            assertEquals("revision-12", finalFile.readText())
+
+            // Same revision + same digest is idempotent (file already present).
+            val idempotent = repo.publishDownloadedDocument(
+                scope, "doc-1", 12, 12, "digest-12", finalFile.path,
+            ) { publishCalls++ }
+            assertEquals(VaultRepository.PublicationResult.Idempotent, idempotent)
+            assertEquals(1, publishCalls)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private suspend fun commit(
         items: List<VaultItem>,
         tombstones: Map<String, Int> = emptyMap(),
         serverIds: Set<String> = items.map { it.id }.toSet() + tombstones.keys,
     ): VaultRepository.SyncCommitResult {
         val books = repo.loadBookkeeping(scope)
-        items.forEach { books.noteItemVersion(it.id, it.version); books.noteItemLiveVersion(it.id, it.version) }
+        items.forEach { books.noteItemAcceptedVersion(it.id, it.version, formatV2 = true) }
         books.noteKnownItemIds(items.map { it.id })
         return repo.commitServerSync(scope, vaultKey, items, tombstones, serverIds, books, confirmedEpoch = 1)
     }
@@ -82,6 +167,37 @@ class D22RoomPathInstrumentedTest {
         val other = VaultScopeIdentity.forVault("other@example.test", vaultKey)!!
         LegacyVaultSource.resetForTest()
         assertFalse("must not start Room-native while legacy is live", repo.initializeRoomNativeScope(other))
+    }
+
+    @Test
+    fun d50CorruptAuthorityAfterRestartFailsClosedNeverLegacy() = runBlocking {
+        // Simulate a restart after cutover: in-memory retirement is gone, but
+        // the durable authority row is corrupt. Neither legacy nor Room may be
+        // chosen until the authority state is established again.
+        VaultPrefs(context).email = "d22@example.test"
+        db.syncMetadataDao().upsert(
+            SyncMetadataEntity(
+                scope.accountId,
+                scope.vaultId,
+                LegacyMigrationMetadata.STORAGE_AUTHORITY_STATE,
+                "NOT_A_REAL_AUTHORITY_STATE",
+                1L,
+            ),
+        )
+        LegacyVaultSource.resetForTest()
+        val store = VaultStore(context, repo)
+        assertNull("corrupt authority must not resolve to a store", store.resolveModeOrNull(vaultKey))
+        assertTrue(runCatching { store.resolveMode(vaultKey) }.exceptionOrNull() is IllegalStateException)
+    }
+
+    @Test
+    fun d51DatabaseUnavailableNeverFallsBackToLegacy() = runBlocking {
+        VaultPrefs(context).email = "d22@example.test"
+        LegacyVaultSource.resetForTest()
+        db.close()
+        val store = VaultStore(context, repo)
+        assertNull("closed database must not select legacy", store.resolveModeOrNull(vaultKey))
+        assertTrue(runCatching { store.resolveMode(vaultKey) }.exceptionOrNull() != null)
     }
 
     @Test
@@ -133,7 +249,7 @@ class D22RoomPathInstrumentedTest {
     @Test
     fun confirmedDeleteRemovesItemAndRecordsFloor() = runBlocking {
         commit(listOf(item("a", 4)))
-        val result = repo.deleteItemDurably(scope, item("a", 4)) { 5 }
+        val result = repo.deleteItemDurably(scope, item("a", 4)) { _, _ -> 5 }
         assertEquals(VaultRepository.DurableDeleteResult.Deleted(5), result)
         assertFalse("a" in visibleIds())
         assertEquals(5, db.itemVersionRecordDao().find(scope.accountId, scope.vaultId, "a")!!.highestDeletedVersion)
@@ -141,9 +257,39 @@ class D22RoomPathInstrumentedTest {
     }
 
     @Test
+    fun d46DeleteConfirmationPersistenceFailureIsExplicitPending() = runBlocking {
+        commit(listOf(item("a", 4)))
+        val failing = VaultRepository(
+            db,
+            faults = object : ConsistencyFaults {
+                override fun beforeCommit(kind: String) {
+                    if (kind == "deletion_confirm") throw IOException("simulated disk full")
+                }
+            },
+        )
+        val result = failing.deleteItemDurably(scope, item("a", 4)) { _, _ -> 5 }
+        assertTrue(result is VaultRepository.DurableDeleteResult.ServerAcceptedPersistencePending)
+        // The journal row is unresolved and, per D-22, the item stays hidden
+        // until the next sync retries the local confirmation successfully.
+        assertEquals(1, repo.unresolvedDeletions(scope).size)
+        assertFalse("a" in visibleIds())
+        val listingSequence = repo.beginServerListing(scope)
+        val unresolved = repo.reconcilePendingDeletions(
+            scope = scope,
+            vaultKey = vaultKey,
+            liveServerItems = emptyMap(),
+            authenticatedTombstones = mapOf("a" to 5),
+            listingSequence = listingSequence,
+        )
+        assertEquals(0, unresolved)
+        assertEquals(5, db.itemVersionRecordDao().find(scope.accountId, scope.vaultId, "a")!!.highestDeletedVersion)
+        assertFalse("a" in visibleIds())
+    }
+
+    @Test
     fun definitiveRefusalKeepsTheItemVisible() = runBlocking {
         commit(listOf(item("a", 4)))
-        val result = repo.deleteItemDurably(scope, item("a", 4)) { throw VaultApiException(409, "changed elsewhere") }
+        val result = repo.deleteItemDurably(scope, item("a", 4)) { _, _ -> throw VaultApiException(409, "changed elsewhere") }
         assertTrue(result is VaultRepository.DurableDeleteResult.Rejected)
         assertTrue("a" in visibleIds())
         assertTrue(repo.unresolvedDeletions(scope).isEmpty())
@@ -152,21 +298,22 @@ class D22RoomPathInstrumentedTest {
     @Test
     fun unknownOutcomeHidesItemUntilServerListingSettlesIt() = runBlocking {
         commit(listOf(item("a", 4), item("b", 7)))
-        val lost = repo.deleteItemDurably(scope, item("a", 4)) { throw IOException("connection reset") }
+        val lost = repo.deleteItemDurably(scope, item("a", 4)) { _, _ -> throw IOException("connection reset") }
         assertTrue(lost is VaultRepository.DurableDeleteResult.Pending)
         assertFalse("pending delete must stay hidden", "a" in visibleIds())
 
-        val notSent = repo.deleteItemDurably(scope, item("b", 7)) { throw VaultApiException(503, "busy") }
+        val notSent = repo.deleteItemDurably(scope, item("b", 7)) { _, _ -> throw VaultApiException(503, "busy") }
         assertTrue(notSent is VaultRepository.DurableDeleteResult.Pending)
         assertFalse("b" in visibleIds())
 
         // Listing fetched after both: a was deleted (tombstone v5), b is still live.
+        val listingSequence = repo.beginServerListing(scope)
         val unresolved = repo.reconcilePendingDeletions(
             scope = scope,
             vaultKey = vaultKey,
             liveServerItems = mapOf("b" to item("b", 7)),
             authenticatedTombstones = mapOf("a" to 5),
-            listingRequestedAt = System.currentTimeMillis() + 1,
+            listingSequence = listingSequence,
         )
         assertEquals(0, unresolved)
         assertFalse("a" in visibleIds())
@@ -175,16 +322,29 @@ class D22RoomPathInstrumentedTest {
     }
 
     @Test
-    fun listingRequestedBeforeTheDeleteCannotRestoreIt() = runBlocking {
+    fun listingSequenceBeforeTheDeleteCannotRestoreIt() = runBlocking {
         commit(listOf(item("a", 4)))
-        val listingRequestedAt = System.currentTimeMillis() - 60_000
-        repo.deleteItemDurably(scope, item("a", 4)) { throw IOException("lost") }
-        // A listing that predates the delete still shows a live; it must be ignored.
+        // The listing starts; the device clock value is irrelevant.
+        val listingSequence = repo.beginServerListing(scope)
+        repo.deleteItemDurably(scope, item("a", 4)) { _, _ -> throw IOException("lost") }
+        // A listing fetched before the delete still shows a live; it must be ignored
+        // because the operation was recorded at the same durable listing boundary.
         val unresolved = repo.reconcilePendingDeletions(
-            scope, vaultKey, mapOf("a" to item("a", 4)), emptyMap(), listingRequestedAt,
+            scope, vaultKey, mapOf("a" to item("a", 4)), emptyMap(), listingSequence,
         )
         assertEquals(1, unresolved)
         assertFalse("a" in visibleIds())
+
+        // A later listing boundary (sequence + 1) is authoritative and restores
+        // the item because the server still reports it live. Wall-clock changes,
+        // forwards or backwards, have no effect on this decision.
+        val laterListing = repo.beginServerListing(scope)
+        assertTrue(laterListing > listingSequence)
+        val resolved = repo.reconcilePendingDeletions(
+            scope, vaultKey, mapOf("a" to item("a", 4)), emptyMap(), laterListing,
+        )
+        assertEquals(0, resolved)
+        assertTrue("a" in visibleIds())
     }
 
     @Test

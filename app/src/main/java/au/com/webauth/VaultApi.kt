@@ -100,6 +100,14 @@ data class DocumentSummary(
     val verifiedFirm: String,
     val signatureLevel: String,
     val selfieCaptured: Boolean,
+    /** D-26: authoritative monotonic revision supplied by the server. */
+    val revision: Int = 0,
+)
+
+data class DownloadedDocument(
+    val file: File,
+    val revision: Int?,
+    val serverSha256: String?,
 )
 
 data class DocumentShare(
@@ -510,6 +518,7 @@ object VaultApi {
                 verifiedFirm = item.optString("verified_firm"),
                 signatureLevel = item.optString("signature_level", "WebAuth Personal signature"),
                 selfieCaptured = item.optBoolean("selfie_captured", false),
+                revision = item.optInt("revision", 0),
             )
         }
         return DocumentList(docs, identity)
@@ -523,8 +532,12 @@ object VaultApi {
         title: String,
         location: String,
         selfieFile: File,
+        operationId: String,
+        payloadHash: String,
         tempDirectory: File,
     ): JSONObject {
+        require(operationId.isNotBlank()) { "Signing operation id is required." }
+        require(payloadHash.isNotBlank()) { "Signing payload hash is required." }
         require(documentFile.isFile) { "The selected document is no longer available." }
         if (documentFile.length() > BoundedIo.MAX_DOCUMENT_BYTES) {
             throw BoundedIo.TooLargeException(BoundedIo.MAX_DOCUMENT_BYTES)
@@ -537,6 +550,8 @@ object VaultApi {
         // Stream the multipart body through a temporary file in fixed-size
         // buffers. The document and selfie are never held in byte arrays.
         val body = MultipartBody.write(tempDirectory, "sign-") { out ->
+            MultipartBody.writeField(out, boundary, "operation_id", operationId)
+            MultipartBody.writeField(out, boundary, "payload_hash", payloadHash)
             MultipartBody.writeField(out, boundary, "title", title)
             MultipartBody.writeField(out, boundary, "location_label", location)
             MultipartBody.writeFilePart(
@@ -679,7 +694,7 @@ object VaultApi {
             target,
             maxBytes,
             validator,
-        )
+        ).file
     }
 
     fun downloadDocumentToFile(
@@ -688,7 +703,16 @@ object VaultApi {
         target: File,
         maxBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
         validator: (File) -> Unit = {},
-    ): File = downloadToFile(
+    ): File = downloadDocumentForPublication(token, docId, target, maxBytes, validator).file
+
+    /** D-26: download a signed document and return its authoritative revision header. */
+    fun downloadDocumentForPublication(
+        token: String,
+        docId: String,
+        target: File,
+        maxBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
+        validator: (File) -> Unit = {},
+    ): DownloadedDocument = downloadToFile(
         "GET",
         "/v1/documents/$docId/download",
         token,
@@ -755,9 +779,13 @@ object VaultApi {
         itemId: String,
         itemType: String,
         baseVersion: Int,
+        operationId: String,
+        payloadHash: String,
         vaultKey: ByteArray,
         epoch: Int,
     ): Int {
+        require(operationId.isNotBlank()) { "Deletion operation id is required." }
+        require(payloadHash.isNotBlank()) { "Deletion payload hash is required." }
         val targetVersion = baseVersion + 1
         // An authenticated tombstone: encrypted at the new version so the next
         // sync can verify that the deletion came from a holder of the vault key.
@@ -765,12 +793,22 @@ object VaultApi {
             vaultKey, itemId, itemType, targetVersion, "{\"deleted\":true}"
         )
         val body = JSONObject()
+            .put("operation_id", operationId)
+            .put("payload_hash", payloadHash)
+            .put("item_type", itemType)
             .put("ciphertext", VaultCrypto.b64(tombstone.ciphertext))
             .put("nonce", VaultCrypto.b64(tombstone.nonce))
             .put("base_version", baseVersion)
             .put("format", 2)
         val response = request("POST", "/v1/items/$itemId/delete", token, body, epoch)
         return response.optInt("version", targetVersion)
+    }
+
+    /** D-47: authoritative operation/signing status by client-generated operation ID. */
+    fun signingStatus(token: String, operationId: String): JSONObject {
+        require(operationId.isNotBlank()) { "Operation id is required." }
+        val encoded = URLEncoder.encode(operationId, "UTF-8")
+        return request("GET", "/v1/operations/$encoded", token, null)
     }
 
     fun listDevices(token: String): List<DeviceInfo> {
@@ -925,6 +963,12 @@ object VaultApi {
         when {
             code == 409 -> return when {
                 text == null -> "That changed on another device. Refresh and try again."
+                lower == "operation_payload_mismatch" ->
+                    "This operation was already sent with different content. Nothing was resent."
+                lower == "operation_scope_mismatch" ->
+                    "That operation belongs to a different account or vault."
+                lower == "operation_expired" ->
+                    "The server expired this operation's history. WebAuth cannot confirm it and will not retry it automatically."
                 lower.startsWith("stale item") || lower.startsWith("item changed") ||
                     lower.startsWith("conflict") || lower.startsWith("item set changed") ||
                     lower.startsWith("item deletion state") || lower.startsWith("item type") ->
@@ -938,6 +982,7 @@ object VaultApi {
                 lower == "account not set up" -> "This account has no vault yet. Create one first."
                 else -> text.replaceFirstChar { it.uppercase() }
             }
+            code == 410 -> return "The server expired this operation's history. WebAuth cannot confirm the outcome and will not retry it automatically."
             code == 413 -> return "That file is too large."
             code == 429 -> return text?.replaceFirstChar { it.uppercase() }
                 ?: "Too many attempts. Wait a minute and try again."
@@ -1144,7 +1189,7 @@ object VaultApi {
         target: File,
         maxBytes: Long,
         validator: (File) -> Unit = {},
-    ): File {
+    ): DownloadedDocument {
         val connection = openAuthedConnection(
             method,
             path,
@@ -1159,7 +1204,16 @@ object VaultApi {
             }
             val code = connection.responseCode
             if (code in 200..299) {
-                return receiveDocument(code, { name -> connection.getHeaderField(name) }, connection.inputStream, target, maxBytes, validator)
+                val file = receiveDocument(code, { name -> connection.getHeaderField(name) }, connection.inputStream, target, maxBytes, validator)
+                val revision = connection.getHeaderField("X-WebAuth-Document-Revision")
+                    ?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+                val serverSha = sequenceOf(
+                    "X-WebAuth-Document-SHA256",
+                    "X-Document-SHA256",
+                    "X-Content-SHA256",
+                ).mapNotNull { name -> connection.getHeaderField(name)?.trim() }
+                    .firstOrNull { it.isNotEmpty() }
+                return DownloadedDocument(file, revision, serverSha)
             }
             val error = connection.errorStream?.use {
                 try {

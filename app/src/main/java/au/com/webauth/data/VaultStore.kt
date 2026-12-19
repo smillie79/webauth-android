@@ -9,6 +9,8 @@ import au.com.webauth.consistency.OperationScope
 import au.com.webauth.consistency.StorageAuthorityState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 /** Which store the screens must read and write for the unlocked vault (D-22). */
@@ -42,33 +44,69 @@ class VaultStore(
      * Decide the storage mode from durable state. If Room is authoritative,
      * legacy writes are switched off before returning (P1-38), so a screen can
      * never write the retired store by accident.
+     *
+     * D-50/D-51: the authority lookup is exhaustive. Corrupt authority or any
+     * database failure fails closed (throws; callers use [resolveModeOrNull]
+     * and show recovery) and NEVER selects legacy. The Room cutover kill switch
+     * only gates *initiating* migration in [maybeCutover]; it can never turn a
+     * database failure into a legacy write after a device may already have
+     * cut over.
      */
-    suspend fun resolveMode(vaultKey: ByteArray): StorageMode = withContext(Dispatchers.IO) {
-        val scope = scopeFor(vaultKey) ?: return@withContext StorageMode.Legacy(null)
-        val authority = repository.authorityState(scope)
-        if (authority is AuthorityStateResult.Known && authority.state.roomAuthoritative) {
-            LegacyVaultSource.markRetired()
-            return@withContext StorageMode.Room(scope)
+    suspend fun resolveMode(vaultKey: ByteArray): StorageMode = try {
+        withContext(Dispatchers.IO) {
+            // D-44: finish any cleanup a previous process could not complete before
+            // picking a store or writing anything.
+            retryPendingCleanups()
+            val scope = scopeFor(vaultKey) ?: return@withContext StorageMode.Legacy(null)
+            when (val authority = repository.authorityState(scope)) {
+                is AuthorityStateResult.Corrupt -> throw IllegalStateException(
+                    "Vault storage authority is corrupt ('${authority.raw}'); refusing to choose a store.",
+                )
+                is AuthorityStateResult.Known -> when {
+                    authority.state.roomAuthoritative -> {
+                        LegacyVaultSource.markRetired()
+                        StorageMode.Room(scope)
+                    }
+                    LegacyVaultSource.isRetired() -> throw IllegalStateException(
+                        "Legacy storage is retired but Room authority is ${authority.state}; refusing to write.",
+                    )
+                    else -> StorageMode.Legacy(scope)
+                }
+                AuthorityStateResult.NotStarted -> {
+                    if (LegacyVaultSource.isRetired()) {
+                        if (repository.initializeRoomNativeScope(scope)) {
+                            StorageMode.Room(scope)
+                        } else {
+                            throw IllegalStateException(
+                                "New vault scope could not start on Room while legacy storage is retired.",
+                            )
+                        }
+                    } else {
+                        StorageMode.Legacy(scope)
+                    }
+                }
+            }
         }
-        if (LegacyVaultSource.isRetired() && repository.initializeRoomNativeScope(scope)) {
-            return@withContext StorageMode.Room(scope)
-        }
-        StorageMode.Legacy(scope)
+    } catch (exc: CancellationException) {
+        // Room's own scope is cancelled when its database is closed, which
+        // surfaces as JobCancellationException while the caller is still active.
+        // That is a database-unavailable failure, not caller cancellation.
+        if (!currentCoroutineContext().isActive) throw exc
+        throw IllegalStateException("Local vault database is unavailable.", exc)
     }
 
     /**
-     * [resolveMode] with a failure policy. If the database cannot be read and
-     * the Room cutover is switched on, returns null: the caller must stop
-     * rather than guess, because guessing "legacy" after a cutover would write
-     * the retired store. With the cutover off, no cutover can have happened,
-     * so legacy is the correct answer.
+     * [resolveMode] with a failure policy: any database or authority error
+     * returns null. Callers must show an unavailable/recovery state and stop;
+     * there is no exception-driven fallback to legacy (D-50/D-51).
      */
     suspend fun resolveModeOrNull(vaultKey: ByteArray): StorageMode? = try {
         resolveMode(vaultKey)
     } catch (exc: CancellationException) {
-        throw exc
+        if (!currentCoroutineContext().isActive) throw exc
+        null
     } catch (_: Exception) {
-        if (BuildConfig.ROOM_CUTOVER_ENABLED || LegacyVaultSource.isRetired()) null else StorageMode.Legacy(null)
+        null
     }
 
     fun coordinator(): LegacyVaultMigrationCoordinator =
@@ -112,31 +150,118 @@ class VaultStore(
         )
     }
 
-    /** After account deletion: drop every local vault record for [email]. Failures are swallowed. */
-    suspend fun forgetAccountQuietly(email: String?) {
-        val account = email?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return
+    private fun cleanupStore(): PendingCleanupStore = PendingCleanupStore(appContext)
+
+    /**
+     * D-44: after account deletion, drop every local vault record for [email].
+     * If the database is temporarily unavailable the account id is durably
+     * queued and retried on the next launch/unlock; returns false so the caller
+     * can tell the user cleanup is still pending instead of silently pretending.
+     */
+    suspend fun forgetAccountDurably(email: String?): Boolean = withContext(Dispatchers.IO) {
+        val account = email?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return@withContext true
         try {
             repository.forgetAccount(account)
+            cleanupStore().clearAccount(account)
+            true
         } catch (exc: CancellationException) {
             throw exc
         } catch (_: Exception) {
-            // The server account is gone; leftover encrypted rows are unreadable without its keys.
+            cleanupStore().enqueueAccount(account)
+            false
         }
     }
 
     /**
-     * After key rotation the old key's Room rows can never be decrypted again
-     * and its scope is dead. Pass the scope computed from the OLD key before
-     * that key is wiped. Failures are swallowed: rotation is already committed.
+     * D-44: after key rotation, drop Room rows for the old vault scope. On
+     * failure the scope is durably queued for retry; returns false when pending.
      */
-    suspend fun forgetScopeQuietly(scope: OperationScope?) {
-        if (scope == null) return
+    suspend fun forgetScopeDurably(scope: OperationScope?): Boolean = withContext(Dispatchers.IO) {
+        if (scope == null) return@withContext true
         try {
             repository.forgetScope(scope)
+            cleanupStore().clearScope(scope)
+            true
         } catch (exc: CancellationException) {
             throw exc
         } catch (_: Exception) {
-            // Orphaned rows are unreadable without the old key; cleanup can be retried later.
+            cleanupStore().enqueueScope(scope)
+            false
         }
+    }
+
+    /** Retry all durably queued account/scope cleanups. Failures stay queued. */
+    suspend fun retryPendingCleanups() = withContext(Dispatchers.IO) {
+        val store = cleanupStore()
+        for (account in store.accounts().toList()) {
+            try {
+                repository.forgetAccount(account)
+                store.clearAccount(account)
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (_: Exception) {
+                // Still unavailable; remain queued for the next launch/unlock.
+            }
+        }
+        for (scope in store.scopes().toList()) {
+            try {
+                repository.forgetScope(scope)
+                store.clearScope(scope)
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (_: Exception) {
+                // Still unavailable; remain queued for the next launch/unlock.
+            }
+        }
+    }
+}
+
+/**
+ * D-44: durable queue of local cleanups whose first attempt failed. Kept in a
+ * separate preferences file so clearing the pairing (webauth_vault) cannot
+ * erase the retry obligation.
+ */
+class PendingCleanupStore(context: Context) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences("webauth_pending_cleanup", Context.MODE_PRIVATE)
+
+    fun accounts(): Set<String> =
+        prefs.getStringSet(KEY_ACCOUNTS, emptySet())?.toSet() ?: emptySet()
+
+    fun enqueueAccount(accountId: String) {
+        val next = accounts() + accountId
+        prefs.edit().putStringSet(KEY_ACCOUNTS, next).commit()
+    }
+
+    fun clearAccount(accountId: String) {
+        val current = accounts()
+        if (accountId !in current) return
+        prefs.edit().putStringSet(KEY_ACCOUNTS, current - accountId).commit()
+    }
+
+    fun scopes(): List<OperationScope> =
+        (prefs.getStringSet(KEY_SCOPES, emptySet())?.toList() ?: emptyList())
+            .mapNotNull { raw ->
+                val parts = raw.split('\u0000', limit = 2)
+                if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) null
+                else OperationScope(parts[0], parts[1])
+            }
+
+    fun enqueueScope(scope: OperationScope) {
+        val encoded = "${scope.accountId}\u0000${scope.vaultId}"
+        val next = prefs.getStringSet(KEY_SCOPES, emptySet()).orEmpty().toSet() + encoded
+        prefs.edit().putStringSet(KEY_SCOPES, next).commit()
+    }
+
+    fun clearScope(scope: OperationScope) {
+        val encoded = "${scope.accountId}\u0000${scope.vaultId}"
+        val current = prefs.getStringSet(KEY_SCOPES, emptySet()).orEmpty().toSet()
+        if (encoded !in current) return
+        prefs.edit().putStringSet(KEY_SCOPES, current - encoded).commit()
+    }
+
+    companion object {
+        private const val KEY_ACCOUNTS = "accounts"
+        private const val KEY_SCOPES = "scopes"
     }
 }

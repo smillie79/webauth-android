@@ -71,6 +71,23 @@ class D22StorageRoutingTest {
     }
 
     @Test
+    fun d49AcceptedVersionAndTombstoneAreExplicitAndRoundTrip() {
+        val books = decode(emptyMap())
+        books.noteItemAcceptedVersion("a", 11, formatV2 = true)
+        assertEquals(11, books.itemVersionHighWater("a"))
+        assertEquals(11, books.itemLiveVersion("a"))
+        assertTrue(books.itemFormatIsV2("a"))
+        assertEquals(0, books.itemDeletedVersion("a"))
+        books.noteItemTombstone("b", 5)
+        assertEquals(5, books.itemVersionHighWater("b"))
+        assertEquals(5, books.itemDeletedVersion("b"))
+        assertEquals(0, books.itemLiveVersion("b"))
+        val reloaded = decode(books.encodedRows())
+        assertEquals(11, reloaded.itemLiveVersion("a"))
+        assertEquals(5, reloaded.itemDeletedVersion("b"))
+    }
+
+    @Test
     fun noChangeLeavesBookkeepingClean() {
         val books = decode(
             mapOf(
