@@ -22,9 +22,11 @@ import au.com.webauth.consistency.StorageAuthorityState
 import au.com.webauth.consistency.StorageAuthorityStateMachine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.util.UUID
 
 /**
@@ -1383,6 +1385,155 @@ class VaultRepository(
                 true
             }
         }
+    }
+
+    // =====================================================================
+    // D-22: durable signing journal used by DocumentsActivity.
+    // =====================================================================
+
+    sealed interface DurableSignResult {
+        /** Signed with full result metadata recorded (SIGNED). */
+        data class Signed(val response: SignResponse) : DurableSignResult
+        /** Server returned success but without result metadata; recorded as PROCESSING. */
+        data class AcceptedWithoutResult(val response: SignResponse) : DurableSignResult
+        /** Server definitively refused; nothing was signed (FAILED). */
+        data class Refused(val status: Int, val message: String) : DurableSignResult
+        /** Outcome unknown (network): RECONCILIATION_REQUIRED, never auto-resubmitted. */
+        data class Unknown(val message: String) : DurableSignResult
+        /** The record could not be written, so nothing was sent. */
+        data class NotStarted(val message: String) : DurableSignResult
+    }
+
+    private fun signingPayloadHash(
+        scope: OperationScope,
+        documentDigest: String,
+        photoDigest: String,
+        title: String,
+        location: String,
+    ): String = OperationPayload(
+        scope = scope,
+        type = OperationType.SIGN_DOCUMENT,
+        objectId = documentDigest,
+        contentDigests = mapOf("document" to documentDigest, "photo" to photoDigest),
+        parameters = mapOf("title" to title, "location" to location),
+    ).sha256Hex()
+
+    /**
+     * Earlier signings of the same document bytes in this scope that did not
+     * definitively fail. A non-empty result means signing again could produce
+     * a duplicate signature; the user must decide (contract P1-19).
+     */
+    suspend fun priorSignings(scope: OperationScope, documentDigest: String): List<PriorSigning> =
+        withContext(Dispatchers.IO) {
+            db.signingOperationDao()
+                .forScope(scope.accountId, scope.vaultId)
+                .filter { it.documentDigest == documentDigest && it.signingState != SigningState.FAILED.name }
+                .map { PriorSigning(it.operationId, it.signingState, it.documentId, it.createdAt) }
+        }
+
+    /**
+     * The user has seen an unknown-outcome signing and chosen to sign again.
+     * That explicit decision closes the old record (FAILED, with the reason
+     * saying exactly why) so it is not offered for recovery forever. Records
+     * that definitely signed are left untouched.
+     */
+    suspend fun closeUnknownSigningsByUser(scope: OperationScope, documentDigest: String): Int {
+        var closed = 0
+        for (prior in priorSignings(scope, documentDigest)) {
+            if (prior.definitelySigned) continue
+            if (updateSigningState(
+                    prior.operationId,
+                    SigningState.FAILED,
+                    reasonCode = "user_signed_again_after_unknown_outcome",
+                    reasonMessage = "The user chose to sign again; the earlier outcome was never confirmed.",
+                ) == StateUpdateResult.UPDATED
+            ) {
+                closed++
+            }
+        }
+        return closed
+    }
+
+    /**
+     * PREPARED is durable before the upload starts. A server answer moves it to
+     * PROCESSING and, with full result metadata, SIGNED. A definite refusal is
+     * FAILED. Anything else is RECONCILIATION_REQUIRED and is never retried
+     * automatically. Delivery (email) is recorded separately and never causes
+     * a re-sign.
+     */
+    suspend fun signDocumentDurably(
+        scope: OperationScope,
+        documentDigest: String,
+        photoDigest: String,
+        title: String,
+        location: String,
+        submit: suspend () -> JSONObject,
+    ): DurableSignResult {
+        val operationId = UUID.randomUUID().toString()
+        val now = clock()
+        val created = createSigningOperation(
+            SigningOperationEntity(
+                operationId = operationId,
+                accountId = scope.accountId,
+                vaultId = scope.vaultId,
+                payloadHash = signingPayloadHash(scope, documentDigest, photoDigest, title, location),
+                documentDigest = documentDigest,
+                photoDigest = photoDigest,
+                // No plaintext title or filename is stored locally.
+                encryptedMetadata = "",
+                signingState = SigningState.PREPARED.name,
+                deliveryState = DeliveryState.NOT_REQUESTED.name,
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
+        if (created != SigningCreateResult.Persisted) {
+            return DurableSignResult.NotStarted("The signing record could not be saved locally ($created).")
+        }
+        val json = try {
+            submit()
+        } catch (exc: CancellationException) {
+            withContext(NonCancellable) {
+                updateSigningState(operationId, SigningState.RECONCILIATION_REQUIRED, "cancelled_during_submit", null)
+            }
+            throw exc
+        } catch (exc: VaultApiException) {
+            val message = exc.message ?: "The server refused to sign the document."
+            if (SigningFailurePolicy.isDefinitiveRefusal(exc.status)) {
+                updateSigningState(operationId, SigningState.FAILED, "server_refused_${exc.status}", message)
+                return DurableSignResult.Refused(exc.status, message)
+            }
+            updateSigningState(operationId, SigningState.RECONCILIATION_REQUIRED, "server_status_${exc.status}", message)
+            return DurableSignResult.Unknown(message)
+        } catch (exc: Exception) {
+            val message = exc.message ?: "The signing outcome is unknown."
+            updateSigningState(operationId, SigningState.RECONCILIATION_REQUIRED, "transport_failure", message)
+            return DurableSignResult.Unknown(message)
+        }
+        val response = SignResponse.parse(json)
+        if (!response.hasResult) {
+            // One transition carrying the reason (a same-state update records nothing).
+            updateSigningState(
+                operationId,
+                SigningState.PROCESSING,
+                "result_metadata_missing",
+                "The server accepted the document but did not return the signed result details.",
+            )
+            return DurableSignResult.AcceptedWithoutResult(response)
+        }
+        updateSigningState(operationId, SigningState.PROCESSING)
+        completeSigning(operationId, response.documentId, response.resultHash, response.verifyUrl)
+        when (response.emailed) {
+            true -> updateDeliveryState(operationId, DeliveryState.ACCEPTED, deliveryId = "local-$operationId")
+            false -> updateDeliveryState(
+                operationId,
+                DeliveryState.FAILED,
+                deliveryId = "local-$operationId",
+                reasonCode = "server_reported_not_emailed",
+            )
+            null -> Unit
+        }
+        return DurableSignResult.Signed(response)
     }
 
     suspend fun createSigningOperation(operation: SigningOperationEntity): SigningCreateResult =

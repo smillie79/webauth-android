@@ -1,0 +1,81 @@
+package au.com.webauth
+
+import au.com.webauth.data.FileDigest
+import au.com.webauth.data.PriorSigning
+import au.com.webauth.data.SignResponse
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+/** D-22 signing journal: response reading, digests and duplicate classification. */
+class D22SigningJournalTest {
+
+    @Test
+    fun flatResponseWithResultIsComplete() {
+        val r = SignResponse.parse(
+            JSONObject().put("id", "doc-1").put("sha256", "ab12").put("verify_url", "https://v/1").put("emailed", true),
+        )
+        assertEquals("doc-1", r.documentId)
+        assertEquals("ab12", r.resultHash)
+        assertEquals("https://v/1", r.verifyUrl)
+        assertEquals(true, r.emailed)
+        assertTrue(r.hasResult)
+    }
+
+    @Test
+    fun nestedDocumentObjectIsRead() {
+        val r = SignResponse.parse(
+            JSONObject()
+                .put("emailed", false)
+                .put("document", JSONObject().put("id", "doc-2").put("document_sha256", "cd34").put("verify_url", "https://v/2")),
+        )
+        assertEquals("doc-2", r.documentId)
+        assertEquals("cd34", r.resultHash)
+        assertEquals(false, r.emailed)
+        assertTrue(r.hasResult)
+    }
+
+    @Test
+    fun missingResultDetailsCannotBeRecordedAsSigned() {
+        val r = SignResponse.parse(JSONObject().put("id", "doc-3").put("emailed", true))
+        assertFalse("without hash and URL, SIGNED must not be recorded (D-17)", r.hasResult)
+    }
+
+    @Test
+    fun absentEmailFlagStaysUnknown() {
+        assertNull(SignResponse.parse(JSONObject().put("id", "x")).emailed)
+    }
+
+    @Test
+    fun blankValuesAreIgnored() {
+        val r = SignResponse.parse(JSONObject().put("document_id", " ").put("id", "doc-4"))
+        assertEquals("doc-4", r.documentId)
+    }
+
+    @Test
+    fun fileDigestMatchesKnownSha256() {
+        val file = Files.createTempFile("digest", ".bin").toFile()
+        try {
+            file.writeText("abc")
+            assertEquals(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                FileDigest.sha256Hex(file),
+            )
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun processingAndSignedCountAsDefinitelySigned() {
+        assertTrue(PriorSigning("a", "SIGNED", "d", 1).definitelySigned)
+        assertTrue(PriorSigning("a", "PROCESSING", null, 1).definitelySigned)
+        assertFalse(PriorSigning("a", "RECONCILIATION_REQUIRED", null, 1).definitelySigned)
+        assertFalse(PriorSigning("a", "PREPARED", null, 1).definitelySigned)
+    }
+}

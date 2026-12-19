@@ -51,6 +51,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import au.com.webauth.data.FileDigest
+import au.com.webauth.data.PriorSigning
+import au.com.webauth.data.VaultRepository
+import au.com.webauth.data.VaultStore
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 class DocumentsActivity : AppCompatActivity() {
     private lateinit var prefs: VaultPrefs
@@ -1142,39 +1148,100 @@ class DocumentsActivity : AppCompatActivity() {
                 fileStore.deletePendingFile(pending.path)
                 fileStore.deleteSelfieFile(selfiePath)
             }
+            suspend fun cleanUpSafely() {
+                if (!cleaned) {
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { cleanUp() }
+                }
+            }
+            fun sendToServer(): JSONObject {
+                val docFile = File(pending.path)
+                val selfieFile = File(selfiePath)
+                val tempDir = fileStore.pendingDirectory()
+                try {
+                    SigningInputPolicy.requireSelfie(selfieFile)
+                    return VaultApi.signDocument(
+                        authToken,
+                        pending.name,
+                        pending.mime,
+                        docFile,
+                        pending.name,
+                        "",
+                        selfieFile,
+                        tempDir,
+                    )
+                } finally {
+                    cleanUp()
+                }
+            }
             try {
-                val result = withContext(Dispatchers.IO) {
-                    val docFile = File(pending.path)
-                    val selfieFile = File(selfiePath)
-                    val tempDir = fileStore.pendingDirectory()
-                    try {
-                        SigningInputPolicy.requireSelfie(selfieFile)
-                        VaultApi.signDocument(
-                            authToken,
-                            pending.name,
-                            pending.mime,
-                            docFile,
-                            pending.name,
-                            "",
-                            selfieFile,
-                            tempDir,
+                // D-22: with the vault unlocked, signing goes through the durable
+                // journal. Without a vault key there is no scope to record it in,
+                // so signing works exactly as before.
+                val store = VaultStore(this@DocumentsActivity)
+                val scope = VaultSession.vaultKey?.let { store.scopeFor(it) }
+                if (scope == null) {
+                    val result = withContext(Dispatchers.IO) { sendToServer() }
+                    val delivered = result.optBoolean("emailed", false)
+                    toast(if (delivered) "Signed. A copy was emailed to you." else "Signed. Email delivery failed; use Download.")
+                    refreshDocuments()
+                    return@launch
+                }
+                val (documentDigest, photoDigest) = withContext(Dispatchers.IO) {
+                    SigningInputPolicy.requireSelfie(File(selfiePath))
+                    FileDigest.sha256Hex(File(pending.path)) to FileDigest.sha256Hex(File(selfiePath))
+                }
+                val prior = store.repository.priorSignings(scope, documentDigest)
+                if (prior.isNotEmpty()) {
+                    if (!confirmSignAgain(prior)) {
+                        cleanUpSafely()
+                        statusView.setTextColor(Palette.SLATE)
+                        statusView.text = "Signing cancelled."
+                        return@launch
+                    }
+                    store.repository.closeUnknownSigningsByUser(scope, documentDigest)
+                }
+                val outcome = store.repository.signDocumentDurably(
+                    scope = scope,
+                    documentDigest = documentDigest,
+                    photoDigest = photoDigest,
+                    title = pending.name,
+                    location = "",
+                ) { withContext(Dispatchers.IO) { sendToServer() } }
+                cleanUpSafely()
+                when (outcome) {
+                    is VaultRepository.DurableSignResult.Signed -> {
+                        toast(
+                            when (outcome.response.emailed) {
+                                false -> "Signed. Email delivery failed; use Download."
+                                else -> "Signed. A copy was emailed to you."
+                            },
                         )
-                    } finally {
-                        cleanUp()
+                        refreshDocuments()
+                    }
+                    is VaultRepository.DurableSignResult.AcceptedWithoutResult -> {
+                        toast("Signed. Refreshing your documents…")
+                        refreshDocuments()
+                    }
+                    is VaultRepository.DurableSignResult.Refused -> {
+                        statusView.setTextColor(Palette.RED)
+                        statusView.text = outcome.message
+                    }
+                    is VaultRepository.DurableSignResult.Unknown -> {
+                        statusView.setTextColor(Palette.RED)
+                        statusView.text = "The signing outcome is unknown (${outcome.message}). " +
+                            "It will not be retried automatically. Check your documents before signing again."
+                        refreshDocuments()
+                    }
+                    is VaultRepository.DurableSignResult.NotStarted -> {
+                        statusView.setTextColor(Palette.RED)
+                        statusView.text = "${outcome.message} Nothing was sent."
                     }
                 }
-                val delivered = result.optBoolean("emailed", false)
-                toast(if (delivered) "Signed. A copy was emailed to you." else "Signed. Email delivery failed; use Download.")
-                refreshDocuments()
             } catch (exc: CancellationException) {
-                if (!cleaned) {
-                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { cleanUp() }
-                }
+                cleanUpSafely()
                 throw exc
             } catch (exc: Exception) {
-                if (!cleaned) {
-                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { cleanUp() }
-                }
+                cleanUpSafely()
                 statusView.setTextColor(Palette.RED)
                 statusView.text = exc.message ?: "Could not sign the document."
             } finally {
@@ -1182,6 +1249,38 @@ class DocumentsActivity : AppCompatActivity() {
             }
         }
     }
+
+    /**
+     * D-22 / P1-19: before signing bytes that were signed before (or may have
+     * been), the user decides. Returns true to sign again.
+     */
+    private suspend fun confirmSignAgain(prior: List<PriorSigning>): Boolean =
+        suspendCancellableCoroutine { continuation ->
+            val signed = prior.any { it.definitelySigned }
+            val message = if (signed) {
+                "This exact document has already been signed from this device. Signing again creates a second signature."
+            } else {
+                "An earlier attempt to sign this exact document did not get a clear answer from the server, " +
+                    "so it may already be signed. Check your documents first. Signing again could create a second signature."
+            }
+            var answered = false
+            val dialog = AlertDialog.Builder(this)
+                .setTitle(if (signed) "Already signed" else "May already be signed")
+                .setMessage(message)
+                .setNegativeButton("Cancel") { _, _ ->
+                    answered = true
+                    if (continuation.isActive) continuation.resume(false)
+                }
+                .setPositiveButton("Sign again") { _, _ ->
+                    answered = true
+                    if (continuation.isActive) continuation.resume(true)
+                }
+                .setOnDismissListener {
+                    if (!answered && continuation.isActive) continuation.resume(false)
+                }
+                .show()
+            continuation.invokeOnCancellation { dialog.dismiss() }
+        }
 
     private fun showDocument(doc: DocumentSummary) {
         val token = token() ?: return
