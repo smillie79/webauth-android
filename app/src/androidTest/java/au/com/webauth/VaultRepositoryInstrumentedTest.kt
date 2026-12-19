@@ -6,9 +6,11 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import au.com.webauth.consistency.DeletionState
 import au.com.webauth.consistency.DeliveryState
+import kotlinx.coroutines.CancellationException
 import au.com.webauth.consistency.OperationScope
 import au.com.webauth.consistency.SigningState
 import au.com.webauth.data.ConsistencyFaults
+import au.com.webauth.data.DeletionOperationEntity
 import au.com.webauth.data.SigningOperationEntity
 import au.com.webauth.data.VaultItemEntity
 import au.com.webauth.data.VaultRepository
@@ -234,7 +236,30 @@ class VaultRepositoryInstrumentedTest {
         assertTrue(mismatch is VaultRepository.SigningCreateResult.PayloadMismatch)
 
         assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateSigningState("sign-1", SigningState.PROCESSING))
-        assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateSigningState("sign-1", SigningState.SIGNED))
+        // SIGNED cannot be recorded without result metadata.
+        assertEquals(VaultRepository.StateUpdateResult.REJECTED_REGRESSION, repo.updateSigningState("sign-1", SigningState.SIGNED))
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.completeSigning("sign-1", "", "result-hash", "https://verify.example/1"),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.completeSigning("sign-1", "doc-1", "result-hash", "https://verify.example/1"),
+        )
+        val completed = repo.signingOperation("sign-1")!!
+        assertEquals(SigningState.SIGNED.name, completed.signingState)
+        assertEquals("doc-1", completed.documentId)
+        assertEquals("result-hash", completed.resultHash)
+        assertEquals("https://verify.example/1", completed.verifyUrl)
+        // Identical duplicate completion is idempotent; conflicting completion is rejected.
+        assertEquals(
+            VaultRepository.StateUpdateResult.UNCHANGED,
+            repo.completeSigning("sign-1", "doc-1", "result-hash", "https://verify.example/1"),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.completeSigning("sign-1", "doc-1", "other-hash", "https://verify.example/1"),
+        )
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
             repo.updateDeliveryState("sign-1", DeliveryState.QUEUED, deliveryId = "delivery-1"),
@@ -269,6 +294,157 @@ class VaultRepositoryInstrumentedTest {
         op = repo.signingOperation("sign-1")!!
         assertEquals(SigningState.SIGNED.name, op.signingState)
         assertEquals(DeliveryState.ACCEPTED.name, op.deliveryState)
+    }
+
+    @Test
+    fun newerLocalItemVersionIsPreservedWhenOlderDeletionConfirmationArrives() = runBlocking {
+        repo.upsertItem(item("versioned-item", version = 10))
+        repo.recordDeletionIntent(scope, "op-versioned", "versioned-item", "login", 10, "payload-v10")
+        repo.markDeletionState("op-versioned", DeletionState.SUBMITTED)
+        // A newer authoritative version synchronises locally before the delayed confirmation.
+        repo.upsertItem(item("versioned-item", version = 12))
+
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.applyDeletionConfirmation("op-versioned", serverVersion = 11),
+        )
+        val kept = db.vaultItemDao().find(scope.accountId, scope.vaultId, "versioned-item")
+        assertNotNull(kept)
+        assertEquals(12, kept!!.version)
+        val op = db.deletionOperationDao().find("op-versioned")!!
+        assertEquals(DeletionState.RECONCILIATION_REQUIRED.name, op.state)
+        assertEquals("newer_local_version", op.reasonCode)
+
+        // Once the server confirms a version at least as new as local, deletion can complete.
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.applyDeletionConfirmation("op-versioned", serverVersion = 13),
+        )
+        assertNull(db.vaultItemDao().find(scope.accountId, scope.vaultId, "versioned-item"))
+        assertEquals(DeletionState.CONFIRMED.name, db.deletionOperationDao().find("op-versioned")!!.state)
+    }
+
+    @Test
+    fun deliveryCannotAdvanceBeforeSigningCompletion() = runBlocking {
+        fun signing(op: String) = SigningOperationEntity(
+            operationId = op,
+            accountId = scope.accountId,
+            vaultId = scope.vaultId,
+            payloadHash = "payload-$op",
+            documentDigest = "doc-$op",
+            photoDigest = "photo-$op",
+            encryptedMetadata = "meta-$op",
+            signingState = SigningState.PREPARED.name,
+            deliveryState = DeliveryState.NOT_REQUESTED.name,
+            createdAt = 1_000L,
+            updatedAt = 1_000L,
+        )
+        assertEquals(VaultRepository.SigningCreateResult.Persisted, repo.createSigningOperation(signing("sign-prepared")))
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.updateDeliveryState("sign-prepared", DeliveryState.ACCEPTED),
+        )
+
+        assertEquals(VaultRepository.SigningCreateResult.Persisted, repo.createSigningOperation(signing("sign-failed")))
+        assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateSigningState("sign-failed", SigningState.FAILED))
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.updateDeliveryState("sign-failed", DeliveryState.QUEUED, deliveryId = "d-failed"),
+        )
+
+        assertEquals(VaultRepository.SigningCreateResult.Persisted, repo.createSigningOperation(signing("sign-processing")))
+        assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateSigningState("sign-processing", SigningState.PROCESSING))
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.updateDeliveryState("sign-processing", DeliveryState.SENDING),
+        )
+
+        // After SIGned with result, delivery uncertainty/acceptance are valid.
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.completeSigning("sign-processing", "doc-proc", "hash-proc", "https://verify.example/proc"),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-processing", DeliveryState.DELIVERY_UNKNOWN, deliveryId = "d-proc"),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-processing", DeliveryState.ACCEPTED, providerMessageId = "p-proc"),
+        )
+    }
+
+    @Test
+    fun submittedDeletionCannotBeCancelledWithoutAuthoritativeConfirmation() = runBlocking {
+        repo.upsertItem(item("cancel-item"))
+        repo.recordDeletionIntent(scope, "op-cancel", "cancel-item", "login", 1, "payload-cancel")
+        repo.markDeletionState("op-cancel", DeletionState.SUBMITTED)
+
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.markDeletionState("op-cancel", DeletionState.CANCELLED),
+        )
+        assertEquals(DeletionState.SUBMITTED.name, db.deletionOperationDao().find("op-cancel")!!.state)
+        assertTrue("cancel-item" in repo.quarantinedItemIds(scope))
+
+        // Authoritative confirmation that the server did not delete the item allows cancellation.
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.markDeletionState("op-cancel", DeletionState.CANCELLED, authoritativeCancellation = true),
+        )
+        assertEquals(DeletionState.CANCELLED.name, db.deletionOperationDao().find("op-cancel")!!.state)
+        assertTrue(repo.eligibleLocalItems(scope).any { it.itemId == "cancel-item" })
+
+        // Unconditional cancellation before submission remains allowed.
+        repo.recordDeletionIntent(scope, "op-pre-submit", "cancel-item", "login", 1, "payload-pre")
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.markDeletionState("op-pre-submit", DeletionState.CANCELLED),
+        )
+    }
+
+    @Test
+    fun unknownJournalStateIsQuarantinedAndExposedForRecovery() = runBlocking {
+        repo.upsertItem(item("unknown-state-item"))
+        repo.upsertItem(item("healthy-item"))
+        db.deletionOperationDao().upsert(
+            DeletionOperationEntity(
+                operationId = "op-corrupt-state",
+                accountId = scope.accountId,
+                vaultId = scope.vaultId,
+                itemId = "unknown-state-item",
+                itemType = "login",
+                baseVersion = 1,
+                payloadHash = "payload-corrupt",
+                state = "NOT_A_REAL_STATE",
+                createdAt = 1_000L,
+                updatedAt = 1_000L,
+            ),
+        )
+
+        val eligible = repo.eligibleLocalItems(scope)
+        assertEquals(listOf("healthy-item"), eligible.map { it.itemId })
+        assertTrue("unknown-state-item" in repo.quarantinedItemIds(scope))
+        val unknown = repo.unknownDeletionStates(scope)
+        assertEquals(listOf("op-corrupt-state"), unknown.map { it.operationId })
+        assertEquals(1, repo.unresolvedDeletions(scope).size)
+    }
+
+    @Test
+    fun coroutineCancellationIsPropagatedNotReportedAsPersistenceFailure() = runBlocking {
+        val cancelling = VaultRepository(
+            db,
+            faults = object : ConsistencyFaults {
+                override fun beforeCommit(kind: String) {
+                    if (kind == "deletion_intent") throw CancellationException("test cancellation")
+                }
+            },
+        )
+        val error = runCatching {
+            cancelling.recordDeletionIntent(scope, "op-cancelled", "item-c", "login", 1, "payload")
+        }.exceptionOrNull()
+        assertTrue("Expected CancellationException, got $error", error is CancellationException)
+        assertNull(db.deletionOperationDao().find("op-cancelled"))
     }
 
     @Test

@@ -11,6 +11,7 @@ import au.com.webauth.consistency.OperationScope
 import au.com.webauth.consistency.PublicationDecision
 import au.com.webauth.consistency.SigningState
 import au.com.webauth.consistency.SigningStateMachine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -122,6 +123,8 @@ class VaultRepository(
                     DeletionIntentResult.Persisted
                 }
             }
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             DeletionIntentResult.PersistenceFailed(exc)
         }
@@ -133,6 +136,7 @@ class VaultRepository(
         serverVersion: Int? = null,
         reasonCode: String? = null,
         reasonMessage: String? = null,
+        authoritativeCancellation: Boolean = false,
     ): StateUpdateResult = withContext(Dispatchers.IO) {
         try {
             mutex.withLock {
@@ -141,7 +145,7 @@ class VaultRepository(
                         ?: return@withTransaction StateUpdateResult.NOT_FOUND
                     val current = DeletionState.valueOf(existing.state)
                     if (current == target) return@withTransaction StateUpdateResult.UNCHANGED
-                    if (!DeletionStateMachine.canTransition(current, target)) {
+                    if (!DeletionStateMachine.canTransition(current, target, authoritativeCancellation)) {
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                     }
                     db.deletionOperationDao().upsert(
@@ -157,6 +161,8 @@ class VaultRepository(
                     StateUpdateResult.UPDATED
                 }
             }
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             StateUpdateResult.PERSISTENCE_FAILED
         }
@@ -177,15 +183,51 @@ class VaultRepository(
                     val existing = db.deletionOperationDao().find(operationId)
                         ?: return@withTransaction StateUpdateResult.NOT_FOUND
                     val current = DeletionState.valueOf(existing.state)
+                    val localItem = db.vaultItemDao().find(
+                        existing.accountId,
+                        existing.vaultId,
+                        existing.itemId,
+                    )
+                    if (localItem != null && localItem.version > serverVersion) {
+                        // A newer authoritative item exists than this delayed confirmation.
+                        // Preserve it and require reconciliation rather than deleting it.
+                        if (current == DeletionState.CONFIRMED) {
+                            return@withTransaction StateUpdateResult.UNCHANGED
+                        }
+                        if (!DeletionStateMachine.canTransition(current, DeletionState.RECONCILIATION_REQUIRED)) {
+                            return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        }
+                        db.deletionOperationDao().upsert(
+                            existing.copy(
+                                state = DeletionState.RECONCILIATION_REQUIRED.name,
+                                serverVersion = serverVersion,
+                                reasonCode = "newer_local_version",
+                                reasonMessage = "Local item version ${localItem.version} is newer than confirmed deletion version $serverVersion",
+                                updatedAt = clock(),
+                            ),
+                        )
+                        faults.beforeCommit("deletion_confirm_preserve_newer")
+                        return@withTransaction StateUpdateResult.UPDATED
+                    }
                     if (current == DeletionState.CONFIRMED) {
-                        // Re-run item removal idempotently in case a previous attempt was partial.
-                        db.vaultItemDao().delete(existing.accountId, existing.vaultId, existing.itemId)
+                        db.vaultItemDao().deleteIfVersionAtMost(
+                            existing.accountId,
+                            existing.vaultId,
+                            existing.itemId,
+                            serverVersion,
+                        )
                         return@withTransaction StateUpdateResult.UNCHANGED
                     }
                     if (!DeletionStateMachine.canTransition(current, DeletionState.CONFIRMED)) {
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                     }
-                    db.vaultItemDao().delete(existing.accountId, existing.vaultId, existing.itemId)
+                    // Version-aware: an item newer than the confirmed deletion version is never removed.
+                    db.vaultItemDao().deleteIfVersionAtMost(
+                        existing.accountId,
+                        existing.vaultId,
+                        existing.itemId,
+                        serverVersion,
+                    )
                     faults.afterWriteBeforeCommit("deletion_confirm")
                     db.deletionOperationDao().upsert(
                         existing.copy(
@@ -198,6 +240,10 @@ class VaultRepository(
                     StateUpdateResult.UPDATED
                 }
             }
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             StateUpdateResult.PERSISTENCE_FAILED
         }
@@ -243,6 +289,8 @@ class VaultRepository(
                     StateUpdateResult.UPDATED
                 }
             }
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             StateUpdateResult.PERSISTENCE_FAILED
         }
@@ -270,42 +318,65 @@ class VaultRepository(
                         StateUpdateResult.UPDATED
                     }
                 }
+            } catch (exc: CancellationException) {
+                throw exc
             } catch (exc: Exception) {
                 StateUpdateResult.PERSISTENCE_FAILED
             }
         }
 
+    private fun deletionStateOrNull(op: DeletionOperationEntity): DeletionState? =
+        runCatching { DeletionState.valueOf(op.state) }.getOrNull()
+
     /**
-     * Load local items usable offline. Only items affected by unresolved deletion
-     * operations are quarantined; unaffected items remain available with no network.
+     * Load local items usable offline in one Room transaction. Only items affected
+     * by unresolved deletion operations are quarantined; unknown/corrupt journal
+     * states fail closed (quarantined) and are exposed via [unknownDeletionStates].
      */
     suspend fun eligibleLocalItems(scope: OperationScope): List<VaultItemEntity> =
         withContext(Dispatchers.IO) {
-            val quarantined = db.deletionOperationDao()
-                .forScope(scope.accountId, scope.vaultId)
-                .filter { runCatching { DeletionState.valueOf(it.state) }.getOrNull()?.requiresQuarantine == true }
-                .map { it.itemId }
-                .toSet()
-            db.vaultItemDao()
-                .forScope(scope.accountId, scope.vaultId)
-                .filterNot { it.itemId in quarantined }
+            db.withTransaction {
+                val ops = db.deletionOperationDao().forScope(scope.accountId, scope.vaultId)
+                val quarantined = ops.filter { op ->
+                    val state = deletionStateOrNull(op)
+                    state == null || state.requiresQuarantine
+                }.map { it.itemId }.toSet()
+                db.vaultItemDao()
+                    .forScope(scope.accountId, scope.vaultId)
+                    .filterNot { it.itemId in quarantined }
+            }
         }
 
     suspend fun quarantinedItemIds(scope: OperationScope): Set<String> =
         withContext(Dispatchers.IO) {
-            db.deletionOperationDao()
-                .forScope(scope.accountId, scope.vaultId)
-                .filter { runCatching { DeletionState.valueOf(it.state) }.getOrNull()?.requiresQuarantine == true }
-                .map { it.itemId }
-                .toSet()
+            db.withTransaction {
+                db.deletionOperationDao()
+                    .forScope(scope.accountId, scope.vaultId)
+                    .filter { op ->
+                        val state = deletionStateOrNull(op)
+                        state == null || state.requiresQuarantine
+                    }
+                    .map { it.itemId }
+                    .toSet()
+            }
         }
 
     suspend fun unresolvedDeletions(scope: OperationScope): List<DeletionOperationEntity> =
         withContext(Dispatchers.IO) {
             db.deletionOperationDao().forScope(scope.accountId, scope.vaultId).filter {
-                val state = runCatching { DeletionState.valueOf(it.state) }.getOrNull()
-                state != null && state != DeletionState.RECONCILED && state != DeletionState.REJECTED && state != DeletionState.CANCELLED
+                val state = deletionStateOrNull(it)
+                state == null || (state != DeletionState.RECONCILED &&
+                    state != DeletionState.REJECTED &&
+                    state != DeletionState.CANCELLED)
             }
+        }
+
+    /** Explicit recovery indicator for corrupt/unrecognised deletion journal states. */
+    suspend fun unknownDeletionStates(scope: OperationScope): List<DeletionOperationEntity> =
+        withContext(Dispatchers.IO) {
+            db.deletionOperationDao()
+                .forScope(scope.accountId, scope.vaultId)
+                .filter { deletionStateOrNull(it) == null }
         }
 
     suspend fun upsertItem(item: VaultItemEntity) = withContext(Dispatchers.IO) {
@@ -344,6 +415,8 @@ class VaultRepository(
                         SigningCreateResult.Persisted
                     }
                 }
+            } catch (exc: CancellationException) {
+                throw exc
             } catch (exc: Exception) {
                 SigningCreateResult.PersistenceFailed(exc)
             }
@@ -362,6 +435,10 @@ class VaultRepository(
                         ?: return@withTransaction StateUpdateResult.NOT_FOUND
                     val current = SigningState.valueOf(existing.signingState)
                     if (current == target) return@withTransaction StateUpdateResult.UNCHANGED
+                    if (target == SigningState.SIGNED) {
+                        // SIGNED requires transactional result metadata via completeSigning().
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
                     if (!SigningStateMachine.canTransition(current, target)) {
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                     }
@@ -377,8 +454,66 @@ class VaultRepository(
                     StateUpdateResult.UPDATED
                 }
             }
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             StateUpdateResult.PERSISTENCE_FAILED
+        }
+    }
+
+    /**
+     * Complete signing atomically with its result metadata. SIGNED is never
+     * recorded without documentId, resultHash and verificationUrl.
+     */
+    suspend fun completeSigning(
+        operationId: String,
+        documentId: String,
+        resultHash: String,
+        verificationUrl: String,
+    ): StateUpdateResult {
+        if (documentId.isBlank() || resultHash.isBlank() || verificationUrl.isBlank()) {
+            return StateUpdateResult.REJECTED_REGRESSION
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                mutex.withLock {
+                    db.withTransaction {
+                        val existing = db.signingOperationDao().find(operationId)
+                            ?: return@withTransaction StateUpdateResult.NOT_FOUND
+                        val current = SigningState.valueOf(existing.signingState)
+                        if (current == SigningState.SIGNED) {
+                            val same = existing.documentId == documentId &&
+                                existing.resultHash == resultHash &&
+                                existing.verifyUrl == verificationUrl
+                            return@withTransaction if (same) {
+                                StateUpdateResult.UNCHANGED
+                            } else {
+                                StateUpdateResult.REJECTED_REGRESSION
+                            }
+                        }
+                        if (!SigningStateMachine.canTransition(current, SigningState.SIGNED)) {
+                            return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        }
+                        db.signingOperationDao().upsert(
+                            existing.copy(
+                                signingState = SigningState.SIGNED.name,
+                                documentId = documentId,
+                                resultHash = resultHash,
+                                verifyUrl = verificationUrl,
+                                updatedAt = clock(),
+                            ),
+                        )
+                        faults.beforeCommit("signing_complete")
+                        StateUpdateResult.UPDATED
+                    }
+                }
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (exc: Exception) {
+                StateUpdateResult.PERSISTENCE_FAILED
+            }
         }
     }
 
@@ -396,6 +531,11 @@ class VaultRepository(
                     val existing = db.signingOperationDao().find(operationId)
                         ?: return@withTransaction StateUpdateResult.NOT_FOUND
                     val current = DeliveryState.valueOf(existing.deliveryState)
+                    val signingState = runCatching { SigningState.valueOf(existing.signingState) }.getOrNull()
+                    if (target != DeliveryState.NOT_REQUESTED && signingState != SigningState.SIGNED) {
+                        // Delivery cannot progress until signing has completed with a result.
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
                     if (current == target) {
                         if (providerMessageId != null && existing.providerMessageId != providerMessageId) {
                             db.signingOperationDao().upsert(
@@ -422,6 +562,8 @@ class VaultRepository(
                     StateUpdateResult.UPDATED
                 }
             }
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             StateUpdateResult.PERSISTENCE_FAILED
         }
@@ -467,6 +609,8 @@ class VaultRepository(
                     }
                 }
             }
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             PublicationResult.PersistenceFailed(exc)
         }

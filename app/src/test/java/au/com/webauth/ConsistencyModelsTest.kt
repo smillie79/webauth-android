@@ -73,6 +73,23 @@ class ConsistencyModelsTest {
         assertTrue(DeletionStateMachine.canTransition(DeletionState.REJECTED, DeletionState.RECONCILED))
         assertFalse(DeletionStateMachine.canTransition(DeletionState.RECONCILED, DeletionState.SUBMITTED))
         assertFalse(DeletionStateMachine.canTransition(DeletionState.REJECTED, DeletionState.CONFIRMED))
+        assertTrue(DeletionStateMachine.canTransition(DeletionState.INTENT, DeletionState.CANCELLED))
+        assertFalse(DeletionStateMachine.canTransition(DeletionState.SUBMITTED, DeletionState.CANCELLED))
+        assertFalse(DeletionStateMachine.canTransition(DeletionState.RECONCILIATION_REQUIRED, DeletionState.CANCELLED))
+        assertTrue(
+            DeletionStateMachine.canTransition(
+                DeletionState.SUBMITTED,
+                DeletionState.CANCELLED,
+                authoritativeCancellation = true,
+            ),
+        )
+        assertTrue(
+            DeletionStateMachine.canTransition(
+                DeletionState.RECONCILIATION_REQUIRED,
+                DeletionState.CANCELLED,
+                authoritativeCancellation = true,
+            ),
+        )
     }
 
     @Test

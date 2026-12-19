@@ -24,10 +24,18 @@ object AtomicFiles {
     private const val BUFFER_BYTES = 64 * 1024
     private const val CLOCK_BACKWARDS_TOLERANCE_MS = 5 * 60 * 1000L
 
-    fun replaceFromInput(input: InputStream, target: File, maxBytes: Long): File =
-        writeAtomically(target) { out -> BoundedIo.copy(input, out, maxBytes) }
+    fun replaceFromInput(
+        input: InputStream,
+        target: File,
+        maxBytes: Long,
+        validate: (File) -> Unit = {},
+    ): File = writeAtomically(target, validate) { out -> BoundedIo.copy(input, out, maxBytes) }
 
-    fun writeAtomically(target: File, write: (OutputStream) -> Unit): File {
+    fun writeAtomically(
+        target: File,
+        validate: (File) -> Unit = {},
+        write: (OutputStream) -> Unit,
+    ): File {
         val absoluteTarget = target.absoluteFile
         val parent = absoluteTarget.parentFile
             ?: throw IOException("Destination has no parent directory: $target")
@@ -43,6 +51,8 @@ object AtomicFiles {
                 buffered.flush()
                 fileOut.fd.sync()
             }
+            // Validate the completed temporary file before it can replace anything.
+            validate(temp)
             moveAtomically(temp, absoluteTarget)
             return absoluteTarget
         } catch (exc: Throwable) {

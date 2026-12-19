@@ -18,6 +18,9 @@ interface VaultItemDao {
     @Query("DELETE FROM vault_items WHERE account_id = :accountId AND vault_id = :vaultId AND item_id = :itemId")
     suspend fun delete(accountId: String, vaultId: String, itemId: String): Int
 
+    @Query("DELETE FROM vault_items WHERE account_id = :accountId AND vault_id = :vaultId AND item_id = :itemId AND version <= :maxVersion")
+    suspend fun deleteIfVersionAtMost(accountId: String, vaultId: String, itemId: String, maxVersion: Int): Int
+
     @Query("DELETE FROM vault_items WHERE account_id = :accountId AND vault_id = :vaultId")
     suspend fun clearScope(accountId: String, vaultId: String)
 }

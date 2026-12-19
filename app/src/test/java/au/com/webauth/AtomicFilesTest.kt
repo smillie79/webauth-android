@@ -72,6 +72,23 @@ class AtomicFilesTest {
     }
 
     @Test
+    fun validationFailureBeforeMovePreservesPreviousFileAndRemovesTemp() {
+        val file = target()
+        atomicWrite(file, "valid-previous".toByteArray())
+
+        val error = runCatching {
+            AtomicFiles.writeAtomically(
+                target = file,
+                validate = { throw au.com.webauth.io.DocumentValidationException("empty or invalid") },
+            ) { out -> out.write("not-a-pdf".toByteArray()) }
+        }.exceptionOrNull()
+
+        assertTrue(error is au.com.webauth.io.DocumentValidationException)
+        assertArrayEquals("valid-previous".toByteArray(), file.readBytes())
+        assertFalse(directory.listFiles()!!.any { it.name.endsWith(".tmp") })
+    }
+
+    @Test
     fun cleanupRemovesStaleUnownedTempsButPreservesProtectedAndFutureFiles() {
         directory.mkdirs()
         val now = 10_000_000_000L

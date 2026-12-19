@@ -4,6 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import au.com.webauth.consistency.SigningInputPolicy
 import au.com.webauth.io.AtomicFiles
+import au.com.webauth.io.DocumentValidation
+import au.com.webauth.io.DocumentValidationException
 import au.com.webauth.io.AtomicReplaceUnavailableException
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -1152,12 +1154,32 @@ object VaultApi {
             }
             val code = connection.responseCode
             if (code in 200..299) {
+                val expectedLength = connection.getHeaderField("Content-Length")?.trim()?.toLongOrNull()
+                val expectedDigest = sequenceOf(
+                    "X-WebAuth-Document-SHA256",
+                    "X-Document-SHA256",
+                    "X-Content-SHA256",
+                ).mapNotNull { connection.getHeaderField(it)?.trim() }
+                    .firstOrNull { it.isNotEmpty() }
+                    ?: connection.getHeaderField("Digest")
+                        ?.substringAfter("sha-256=", "")
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
                 val input = connection.inputStream
                 input.use {
                     try {
-                        AtomicFiles.replaceFromInput(it, target, maxBytes)
+                        AtomicFiles.replaceFromInput(it, target, maxBytes) { temp ->
+                            DocumentValidation.requireNonEmpty(temp)
+                            DocumentValidation.requireExpectedLength(temp, expectedLength)
+                            if (expectedDigest != null) {
+                                DocumentValidation.requireSha256(temp, expectedDigest)
+                            }
+                            DocumentValidation.requirePdf(temp)
+                        }
                     } catch (_: BoundedIo.TooLargeException) {
                         throw VaultApiException(code, "The download was larger than the allowed limit.")
+                    } catch (exc: DocumentValidationException) {
+                        throw VaultApiException(code, exc.message ?: "Downloaded document failed validation; the previous copy was preserved.")
                     } catch (exc: AtomicReplaceUnavailableException) {
                         throw VaultApiException(code, exc.message ?: "Could not safely replace the existing document; the previous copy was preserved.")
                     }

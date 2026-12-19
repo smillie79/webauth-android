@@ -13,7 +13,15 @@ Unreleased development branch (`release/1.13.3`). Google Play production and `we
 - **`AtomicFiles`**: temp file in destination directory, bounded copy, flush + fd sync, atomic move/replace with no delete-then-copy fallback, stale temp cleanup that preserves active files and tolerates clock jumps.
 - **Mandatory signing photograph**: client checks non-empty selfie before signing; `VaultApi.signDocument` no longer accepts a null/optional photograph.
 - **Error classification foundation**: `TransportErrorClassifier` and transport exception mapping; `VaultApi.request()` and `downloadToFile()` oversized success/error responses are classified as response-too-large, not network failure; document downloads use atomic replacement.
-- **Tests**: 80 JVM unit tests and 20 Android instrumentation tests (including Room repository failure/transaction/state tests); measured combined coverage 22.7% line / 17.1% branch (up from 12.2% / 11.3%).
+- **Implementation-review fixes D-15 to D-21** (see `docs/DEFECT_REGISTER.md`):
+  - D-15: completed downloads validated before atomic replacement (non-empty, Content-Length, optional SHA-256 header, PDF header/EOF); invalid/empty/truncated/HTML content preserves the previous PDF.
+  - D-16: deletion confirmation is version-aware (`DELETE ... WHERE version <= confirmedVersion`); newer local version is preserved for reconciliation.
+  - D-17: `completeSigning()` persists SIGNED with documentId/resultHash/verifyUrl together; SIGNED cannot be set without result metadata.
+  - D-18: delivery cannot progress unless signing is SIGNED; cross-state enforced in the same transaction.
+  - D-19: cancellation after submission requires authoritative server confirmation; unknown outcomes remain quarantined.
+  - D-20: offline eligible-item lookup is one Room transaction; unknown journal states fail closed and are exposed for recovery.
+  - D-21: coroutine cancellation propagates from repository methods instead of being returned as persistence failure.
+- **Tests**: 83 JVM unit tests and 26 Android instrumentation tests pass (including Room repository transaction/state tests and a file-backed DB close/reopen recovery suite); measured combined coverage 23.8% line / 18.6% branch (up from 22.7% / 17.1%). In-memory component tests are qualified in `docs/TESTING.md`; genuine process-death/end-to-end failure tests remain open.
 - `docs/CONSISTENCY_ARCHITECTURE.md` and `docs/BACKEND_CONTRACTS.md` added.
 
 ### Still open before 1.13.3 release

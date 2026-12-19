@@ -81,25 +81,31 @@ enum class DeletionState {
 }
 
 object DeletionStateMachine {
-    fun canTransition(from: DeletionState, to: DeletionState): Boolean = when {
+    fun canTransition(
+        from: DeletionState,
+        to: DeletionState,
+        authoritativeCancellation: Boolean = false,
+    ): Boolean = when {
         from == to -> true
         from == DeletionState.RECONCILED -> false
         from == DeletionState.INTENT -> to == DeletionState.SUBMITTED || to == DeletionState.CANCELLED
+        // After submission a deletion may only be cancelled when the server has
+        // authoritatively confirmed that it did not occur. Abandoning a screen is
+        // not cancellation.
+        to == DeletionState.CANCELLED ->
+            authoritativeCancellation &&
+                (from == DeletionState.SUBMITTED || from == DeletionState.RECONCILIATION_REQUIRED)
         from == DeletionState.SUBMITTED -> to == DeletionState.CONFIRMED ||
             to == DeletionState.RECONCILIATION_REQUIRED ||
             to == DeletionState.REJECTED ||
-            to == DeletionState.CONFLICT ||
-            to == DeletionState.CANCELLED
+            to == DeletionState.CONFLICT
         from == DeletionState.CONFIRMED -> to == DeletionState.RECONCILED
         from == DeletionState.RECONCILIATION_REQUIRED -> to == DeletionState.CONFIRMED ||
             to == DeletionState.REJECTED ||
-            to == DeletionState.CONFLICT ||
-            to == DeletionState.CANCELLED
+            to == DeletionState.CONFLICT
         from == DeletionState.REJECTED -> to == DeletionState.RECONCILED
         from == DeletionState.CONFLICT -> to == DeletionState.RECONCILIATION_REQUIRED ||
-            to == DeletionState.RECONCILED ||
-            to == DeletionState.CANCELLED
-        from == DeletionState.CANCELLED -> to == DeletionState.RECONCILED
+            to == DeletionState.RECONCILED
         else -> false
     }
 }

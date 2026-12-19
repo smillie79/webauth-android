@@ -16,9 +16,9 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-19)
 
-- **80 JVM unit tests** pass.
-- **20 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **Measured combined coverage:** 22.7% line, 17.1% branch, 22.4% instruction, 31.1% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet.
+- **83 JVM unit tests** pass.
+- **26 Android instrumentation tests** pass on an Android 14 API 34 emulator.
+- **Measured combined coverage:** 23.8% line, 18.6% branch, 23.4% instruction, 31.9% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet.
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
 
@@ -35,10 +35,12 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 - `DocumentsActivity` recreation, pending upload state restoration and absence of the device token from saved activity state (instrumentation).
 - Push token registration deduplication and vault deletion cache policy.
 - 1.13.3 foundation: canonical operation payload binding, deletion state machine and Room transactions (intent/confirm/reject/reconcile/quarantine), separate monotonic signing/delivery states including DELIVERY_UNKNOWN, document revision publication guard, AtomicFiles interrupted/concurrent replacement and clock-jump cleanup, mandatory signing selfie policy, transport error classification for oversized success/error responses.
+- D-15..D-21 implementation-review fixes: download content validation before atomic move (non-empty/Content-Length/digest/PDF structure), version-aware deletion confirmation, transactional `completeSigning` result persistence, delivery gated on SIGNED, authoritative cancellation rules, single-transaction offline snapshot with unknown-state fail-closed recovery, cancellation propagation.
+- File-backed Room recovery suite (`VaultRepositoryFilePersistenceTest`): persist deletion/signing/delivery/publication operations, close DB, reopen from disk and recover outstanding operations.
 
 ## Known gaps (not yet adequate)
 
-- No process-death restoration test (configuration-change recreation is tested; OS process kill is not).
+- No genuine OS process-death test yet: configuration-change recreation and a file-backed Room close/reopen recovery test are present, but the repository suite uses a live database object/in-memory tests and cannot close the P1 process-death requirement. Test descriptions in `DEFECT_REGISTER.md` are qualified accordingly.
 - No memory-pressure / low-RAM / large-file stress test on a constrained device or emulator.
 - No end-to-end network interruption, retry, timeout or server-integration tests against a test backend.
 - No instrumentation coverage for biometric prompt, camera/selfie capture, QR scanner or the full signing flow.
