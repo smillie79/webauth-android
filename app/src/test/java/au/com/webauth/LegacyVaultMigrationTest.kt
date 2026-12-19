@@ -1,7 +1,12 @@
 package au.com.webauth
 
+import au.com.webauth.consistency.StorageAuthorityState
+import au.com.webauth.consistency.StorageAuthorityStateMachine
 import au.com.webauth.data.LegacyMetadataCodec
+import au.com.webauth.data.LegacySnapshotDigest
 import au.com.webauth.data.LegacyVaultMetadata
+import au.com.webauth.data.LegacyVaultMetadataRead
+import au.com.webauth.data.LegacyVaultSnapshot
 import au.com.webauth.data.VaultItemCodec
 import au.com.webauth.data.VaultItemEntity
 import au.com.webauth.data.VaultScopeIdentity
@@ -52,6 +57,7 @@ class LegacyVaultMigrationTest {
             itemLiveVersions = mapOf("a" to 6, "z" to 2),
             itemFormatsV2 = mapOf("z" to false, "a" to true),
             vaultEpoch = 12,
+            absentMetadataKeys = setOf("vault_epoch"),
         )
         val encoded = LegacyMetadataCodec.encodeMetadata(metadata)
         assertEquals("[\"a\",\"b\"]", encoded["known_item_ids"])
@@ -59,6 +65,7 @@ class LegacyVaultMigrationTest {
         assertEquals("{\"a\":6,\"z\":2}", encoded["item_live_versions"])
         assertEquals("{\"a\":true,\"z\":false}", encoded["item_formats_v2"])
         assertEquals("12", encoded["vault_epoch"])
+        assertEquals("[\"vault_epoch\"]", encoded["absent_metadata_keys"])
 
         val other = LegacyVaultMetadata(
             knownItemIds = setOf("b", "a"),
@@ -66,23 +73,152 @@ class LegacyVaultMigrationTest {
             itemLiveVersions = mapOf("z" to 2, "a" to 6),
             itemFormatsV2 = mapOf("a" to true, "z" to false),
             vaultEpoch = 12,
+            absentMetadataKeys = setOf("vault_epoch"),
         )
         assertEquals(encoded, LegacyMetadataCodec.encodeMetadata(other))
 
-        assertEquals(metadata.knownItemIds, LegacyMetadataCodec.decodeStringSet(encoded["known_item_ids"]))
-        assertEquals(metadata.itemVersions, LegacyMetadataCodec.decodeIntMap(encoded["item_versions"]))
-        assertEquals(metadata.itemLiveVersions, LegacyMetadataCodec.decodeIntMap(encoded["item_live_versions"]))
-        assertEquals(metadata.itemFormatsV2, LegacyMetadataCodec.decodeBooleanMap(encoded["item_formats_v2"]))
+        assertEquals(
+            MetadataReadResult.Valid(metadata.knownItemIds),
+            LegacyMetadataCodec.decodeStringSet(encoded["known_item_ids"]),
+        )
+        assertEquals(
+            MetadataReadResult.Valid(metadata.itemVersions),
+            LegacyMetadataCodec.decodeIntMap(encoded["item_versions"]),
+        )
+        assertEquals(
+            MetadataReadResult.Valid(metadata.itemLiveVersions),
+            LegacyMetadataCodec.decodeIntMap(encoded["item_live_versions"]),
+        )
+        assertEquals(
+            MetadataReadResult.Valid(metadata.itemFormatsV2),
+            LegacyMetadataCodec.decodeBooleanMap(encoded["item_formats_v2"]),
+        )
     }
 
     @Test
-    fun metadataCodecFailsSafeOnCorruptValues() {
-        assertTrue(LegacyMetadataCodec.decodeStringSet("not-json").isEmpty())
-        assertTrue(LegacyMetadataCodec.decodeIntMap("not-json").isEmpty())
-        assertTrue(LegacyMetadataCodec.decodeBooleanMap("not-json").isEmpty())
-        assertTrue(LegacyMetadataCodec.decodeStringSet(null).isEmpty())
-        assertTrue(LegacyMetadataCodec.decodeIntMap(null).isEmpty())
-        assertTrue(LegacyMetadataCodec.decodeBooleanMap(null).isEmpty())
+    fun metadataCodecDistinguishesAbsentValidAndCorrupt() {
+        assertEquals(MetadataReadResult.Absent, LegacyMetadataCodec.decodeStringSet(null))
+        assertEquals(MetadataReadResult.Absent, LegacyMetadataCodec.decodeIntMap(null))
+        assertEquals(MetadataReadResult.Absent, LegacyMetadataCodec.decodeBooleanMap(null))
+
+        assertTrue(LegacyMetadataCodec.decodeStringSet("not-json") is MetadataReadResult.Corrupt)
+        assertTrue(LegacyMetadataCodec.decodeIntMap("not-json") is MetadataReadResult.Corrupt)
+        assertTrue(LegacyMetadataCodec.decodeBooleanMap("not-json") is MetadataReadResult.Corrupt)
+        assertTrue(LegacyMetadataCodec.decodeIntMap("{\"a\":\"four\"}") is MetadataReadResult.Corrupt)
+        assertTrue(LegacyMetadataCodec.decodeBooleanMap("{\"a\":\"yes\"}") is MetadataReadResult.Corrupt)
+
+        assertEquals(
+            MetadataReadResult.Valid(emptyMap<String, Int>()),
+            LegacyMetadataCodec.decodeIntMap("{}"),
+        )
+        assertEquals(
+            MetadataReadResult.Valid(emptyMap<String, Boolean>()),
+            LegacyMetadataCodec.decodeBooleanMap("{}"),
+        )
+        assertEquals(
+            MetadataReadResult.Valid(emptySet<String>()),
+            LegacyMetadataCodec.decodeStringSet("[]"),
+        )
+    }
+
+    @Test
+    fun metadataReadResultRecordsAbsentPolicyAndBlocksCorrupt() {
+        val validEmpty = LegacyVaultMetadataRead(
+            knownItemIds = MetadataReadResult.Valid(emptySet()),
+            itemVersions = MetadataReadResult.Valid(emptyMap()),
+            itemLiveVersions = MetadataReadResult.Valid(emptyMap()),
+            itemFormatsV2 = MetadataReadResult.Valid(emptyMap()),
+            vaultEpoch = MetadataReadResult.Valid(0),
+        )
+        val valid = validEmpty.toMetadataOrNull()
+        assertNotNull(valid)
+        assertTrue(valid!!.absentMetadataKeys.isEmpty())
+
+        val absent = LegacyVaultMetadataRead(
+            knownItemIds = MetadataReadResult.Absent,
+            itemVersions = MetadataReadResult.Absent,
+            itemLiveVersions = MetadataReadResult.Absent,
+            itemFormatsV2 = MetadataReadResult.Absent,
+            vaultEpoch = MetadataReadResult.Absent,
+        )
+        val resolved = absent.toMetadataOrNull()
+        assertNotNull(resolved)
+        assertEquals(
+            setOf("known_item_ids", "item_versions", "item_live_versions", "item_formats_v2", "vault_epoch"),
+            resolved!!.absentMetadataKeys,
+        )
+
+        val corrupt = validEmpty.copy(knownItemIds = MetadataReadResult.Corrupt("bad json"))
+        assertNull(corrupt.toMetadataOrNull())
+        assertEquals(listOf("bad json"), corrupt.corruptReasons())
+    }
+
+    @Test
+    fun snapshotDigestIsStableAcrossOrderAndChangesWithContentOrMetadata() {
+        val items = listOf(
+            VaultItem("a", "login", "Title A", "u", "p", "", "", 1, "Firm"),
+            VaultItem("b", "login", "Title B", "u2", "p2", "", "", 2, "Firm"),
+        )
+        val base = LegacyVaultSnapshot(items)
+        assertEquals(LegacySnapshotDigest.compute(base), LegacySnapshotDigest.compute(LegacyVaultSnapshot(items.reversed())))
+
+        val changedContent = LegacyVaultSnapshot(listOf(items[0].copy(password = "changed"), items[1]))
+        assertNotEquals(LegacySnapshotDigest.compute(base), LegacySnapshotDigest.compute(changedContent))
+
+        val changedMetadata = base.copy(metadata = LegacyVaultMetadata(vaultEpoch = 9))
+        assertNotEquals(LegacySnapshotDigest.compute(base), LegacySnapshotDigest.compute(changedMetadata))
+
+        val changedAbsent = base.copy(metadata = LegacyVaultMetadata(absentMetadataKeys = setOf("vault_epoch")))
+        assertNotEquals(LegacySnapshotDigest.compute(base), LegacySnapshotDigest.compute(changedAbsent))
+    }
+
+    @Test
+    fun storageAuthorityTransitionsAreMonotonicAndRetirementNeedsRoomAuthority() {
+        assertTrue(
+            StorageAuthorityStateMachine.canTransition(
+                StorageAuthorityState.NOT_STARTED,
+                StorageAuthorityState.SNAPSHOT_VERIFIED,
+            ),
+        )
+        assertTrue(
+            StorageAuthorityStateMachine.canTransition(
+                StorageAuthorityState.SNAPSHOT_VERIFIED,
+                StorageAuthorityState.CUTOVER_PENDING,
+            ),
+        )
+        assertTrue(
+            StorageAuthorityStateMachine.canTransition(
+                StorageAuthorityState.CUTOVER_PENDING,
+                StorageAuthorityState.ROOM_AUTHORITATIVE,
+            ),
+        )
+        assertTrue(
+            StorageAuthorityStateMachine.canTransition(
+                StorageAuthorityState.ROOM_AUTHORITATIVE,
+                StorageAuthorityState.LEGACY_RETIRED,
+            ),
+        )
+        assertFalse(
+            StorageAuthorityStateMachine.canTransition(
+                StorageAuthorityState.SNAPSHOT_VERIFIED,
+                StorageAuthorityState.LEGACY_RETIRED,
+            ),
+        )
+        assertFalse(
+            StorageAuthorityStateMachine.canTransition(
+                StorageAuthorityState.SNAPSHOT_VERIFIED,
+                StorageAuthorityState.NOT_STARTED,
+            ),
+        )
+        assertFalse(
+            StorageAuthorityStateMachine.canTransition(
+                StorageAuthorityState.LEGACY_RETIRED,
+                StorageAuthorityState.ROOM_AUTHORITATIVE,
+            ),
+        )
+        assertFalse(StorageAuthorityState.SNAPSHOT_VERIFIED.roomAuthoritative)
+        assertTrue(StorageAuthorityState.SNAPSHOT_VERIFIED.legacyAuthoritative)
+        assertTrue(StorageAuthorityState.ROOM_AUTHORITATIVE.roomAuthoritative)
     }
 
     @Test

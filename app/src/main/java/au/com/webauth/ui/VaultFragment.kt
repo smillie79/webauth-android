@@ -726,9 +726,9 @@ class VaultFragment : Fragment() {
                     }
                 }
                 if (cacheProblem == null) {
-                    // Import the legacy encrypted cache into the transactional store
-                    // once per vault scope. The old cache stays untouched until the
-                    // verified marker exists; any failure leaves the legacy path in use.
+                    // Verify a snapshot into the transactional store once per vault
+                    // scope. Legacy storage remains authoritative until an explicit
+                    // cutover (D-32); the legacy cache is never modified here.
                     migrationNote = withContext(Dispatchers.IO) {
                         try {
                             val appContext = context.applicationContext
@@ -738,7 +738,10 @@ class VaultFragment : Fragment() {
                                 prefs = VaultPrefs(appContext),
                             )
                             when (coordinator.ensureMigrated(key)) {
-                                is MigrationCheck.Failed -> "Local consistency store migration pending"
+                                MigrationCheck.CutoverPending ->
+                                    "Local consistency store cutover pending"
+                                is MigrationCheck.Failed ->
+                                    "Local consistency store migration pending"
                                 else -> null
                             }
                         } catch (exc: CancellationException) {

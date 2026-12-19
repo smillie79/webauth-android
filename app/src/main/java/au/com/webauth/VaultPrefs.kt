@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import au.com.webauth.data.LegacyVaultMetadataRead
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -89,15 +90,30 @@ class VaultPrefs(context: Context) {
 
 
 
-    fun knownItemIds(): Set<String> = try {
-        val array = org.json.JSONArray(prefs.getString(KEY_KNOWN_ITEM_IDS, "[]") ?: "[]")
-        (0 until array.length()).mapNotNull { array.optString(it, "").takeIf(String::isNotBlank) }.toSet()
-    } catch (_: Exception) {
-        emptySet()
+    fun knownItemIds(): Set<String> =
+        (knownItemIdsResult() as? MetadataReadResult.Valid)?.value ?: emptySet()
+
+    /** Strict reader: Absent vs Valid vs Corrupt (D-34). */
+    fun knownItemIdsResult(): MetadataReadResult<Set<String>> {
+        val raw = prefs.getString(KEY_KNOWN_ITEM_IDS, null)
+            ?: return MetadataReadResult.Absent
+        return try {
+            val array = org.json.JSONArray(raw)
+            val out = HashSet<String>()
+            for (index in 0 until array.length()) {
+                val value = array.optString(index, "")
+                if (value.isNotBlank()) out.add(value)
+            }
+            MetadataReadResult.Valid(out)
+        } catch (exc: Exception) {
+            MetadataReadResult.Corrupt("$KEY_KNOWN_ITEM_IDS: ${exc.message ?: "invalid JSON"}")
+        }
     }
 
     fun noteKnownItemIds(ids: Collection<String>) {
-        prefs.edit().putString(KEY_KNOWN_ITEM_IDS, org.json.JSONArray(ids.toList()).toString()).apply()
+        LegacyVaultSource.mutate {
+            prefs.edit().putString(KEY_KNOWN_ITEM_IDS, org.json.JSONArray(ids.toList()).toString()).apply()
+        }
     }
 
     fun itemVersionHighWater(itemId: String): Int = try {
@@ -109,13 +125,15 @@ class VaultPrefs(context: Context) {
     fun noteItemVersion(itemId: String, version: Int) {
         val current = itemVersionHighWater(itemId)
         if (version <= current) return
-        val obj = try {
-            org.json.JSONObject(prefs.getString(KEY_ITEM_VERSIONS, "{}") ?: "{}")
-        } catch (_: Exception) {
-            org.json.JSONObject()
+        LegacyVaultSource.mutate {
+            val obj = try {
+                org.json.JSONObject(prefs.getString(KEY_ITEM_VERSIONS, "{}") ?: "{}")
+            } catch (_: Exception) {
+                org.json.JSONObject()
+            }
+            obj.put(itemId, version)
+            prefs.edit().putString(KEY_ITEM_VERSIONS, obj.toString()).apply()
         }
-        obj.put(itemId, version)
-        prefs.edit().putString(KEY_ITEM_VERSIONS, obj.toString()).apply()
     }
 
     /** Highest version this device has successfully decrypted as a live item. */
@@ -128,13 +146,15 @@ class VaultPrefs(context: Context) {
     fun noteItemLiveVersion(itemId: String, version: Int) {
         val current = itemLiveVersion(itemId)
         if (version <= current) return
-        val obj = try {
-            org.json.JSONObject(prefs.getString(KEY_ITEM_LIVE_VERSIONS, "{}") ?: "{}")
-        } catch (_: Exception) {
-            org.json.JSONObject()
+        LegacyVaultSource.mutate {
+            val obj = try {
+                org.json.JSONObject(prefs.getString(KEY_ITEM_LIVE_VERSIONS, "{}") ?: "{}")
+            } catch (_: Exception) {
+                org.json.JSONObject()
+            }
+            obj.put(itemId, version)
+            prefs.edit().putString(KEY_ITEM_LIVE_VERSIONS, obj.toString()).apply()
         }
-        obj.put(itemId, version)
-        prefs.edit().putString(KEY_ITEM_LIVE_VERSIONS, obj.toString()).apply()
     }
 
 
@@ -145,52 +165,95 @@ class VaultPrefs(context: Context) {
     }
 
     fun noteItemFormatV2(itemId: String) {
-        val obj = try {
-            org.json.JSONObject(prefs.getString(KEY_ITEM_FORMATS, "{}") ?: "{}")
-        } catch (_: Exception) {
-            org.json.JSONObject()
+        if (itemFormatIsV2(itemId)) return
+        LegacyVaultSource.mutate {
+            val obj = try {
+                org.json.JSONObject(prefs.getString(KEY_ITEM_FORMATS, "{}") ?: "{}")
+            } catch (_: Exception) {
+                org.json.JSONObject()
+            }
+            obj.put(itemId, true)
+            prefs.edit().putString(KEY_ITEM_FORMATS, obj.toString()).apply()
         }
-        obj.put(itemId, true)
-        prefs.edit().putString(KEY_ITEM_FORMATS, obj.toString()).apply()
     }
 
-    /** Read-only snapshot of the per-item version floor map, for migration. */
-    fun itemVersions(): Map<String, Int> = readIntMap(KEY_ITEM_VERSIONS)
+    /** Convenience snapshots for non-migration callers; migration uses the strict Result readers. */
+    fun itemVersions(): Map<String, Int> =
+        (itemVersionsResult() as? MetadataReadResult.Valid)?.value ?: emptyMap()
 
-    /** Read-only snapshot of the per-item live-version map, for migration. */
-    fun itemLiveVersions(): Map<String, Int> = readIntMap(KEY_ITEM_LIVE_VERSIONS)
+    fun itemLiveVersions(): Map<String, Int> =
+        (itemLiveVersionsResult() as? MetadataReadResult.Valid)?.value ?: emptyMap()
 
-    /** Read-only snapshot of the per-item v2-format map, for migration. */
-    fun itemFormatsV2(): Map<String, Boolean> = try {
-        val obj = org.json.JSONObject(prefs.getString(KEY_ITEM_FORMATS, "{}") ?: "{}")
-        val out = LinkedHashMap<String, Boolean>()
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val key = keys.next()
-            out[key] = obj.optBoolean(key, false)
+    fun itemFormatsV2(): Map<String, Boolean> =
+        (itemFormatsV2Result() as? MetadataReadResult.Valid)?.value ?: emptyMap()
+
+    fun itemVersionsResult(): MetadataReadResult<Map<String, Int>> = readIntMapResult(KEY_ITEM_VERSIONS)
+
+    fun itemLiveVersionsResult(): MetadataReadResult<Map<String, Int>> = readIntMapResult(KEY_ITEM_LIVE_VERSIONS)
+
+    fun itemFormatsV2Result(): MetadataReadResult<Map<String, Boolean>> {
+        val raw = prefs.getString(KEY_ITEM_FORMATS, null)
+            ?: return MetadataReadResult.Absent
+        return try {
+            val obj = org.json.JSONObject(raw)
+            val out = LinkedHashMap<String, Boolean>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                val value = obj.get(name)
+                if (value !is Boolean) {
+                    return MetadataReadResult.Corrupt("$KEY_ITEM_FORMATS.$name is not a boolean")
+                }
+                out[name] = value
+            }
+            MetadataReadResult.Valid(out.toSortedMap())
+        } catch (exc: Exception) {
+            MetadataReadResult.Corrupt("$KEY_ITEM_FORMATS: ${exc.message ?: "invalid JSON"}")
         }
-        out.toSortedMap()
-    } catch (_: Exception) {
-        emptyMap()
     }
 
-    private fun readIntMap(key: String): Map<String, Int> = try {
-        val obj = org.json.JSONObject(prefs.getString(key, "{}") ?: "{}")
-        val out = LinkedHashMap<String, Int>()
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val name = keys.next()
-            out[name] = obj.optInt(name, 0)
+    private fun readIntMapResult(key: String): MetadataReadResult<Map<String, Int>> {
+        val raw = prefs.getString(key, null)
+            ?: return MetadataReadResult.Absent
+        return try {
+            val obj = org.json.JSONObject(raw)
+            val out = LinkedHashMap<String, Int>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val name = keys.next()
+                val value = obj.get(name)
+                if (value !is Number) {
+                    return MetadataReadResult.Corrupt("$key.$name is not a number")
+                }
+                out[name] = value.toInt()
+            }
+            MetadataReadResult.Valid(out.toSortedMap())
+        } catch (exc: Exception) {
+            MetadataReadResult.Corrupt("$key: ${exc.message ?: "invalid JSON"}")
         }
-        out.toSortedMap()
-    } catch (_: Exception) {
-        emptyMap()
     }
 
+    fun vaultEpochResult(): MetadataReadResult<Int> =
+        if (!prefs.contains(KEY_VAULT_EPOCH)) {
+            MetadataReadResult.Absent
+        } else {
+            MetadataReadResult.Valid(prefs.getInt(KEY_VAULT_EPOCH, 0))
+        }
+
+    /** Strict snapshot used by migration (D-34). */
+    fun legacyMetadataRead(): LegacyVaultMetadataRead = LegacyVaultMetadataRead(
+        knownItemIds = knownItemIdsResult(),
+        itemVersions = itemVersionsResult(),
+        itemLiveVersions = itemLiveVersionsResult(),
+        itemFormatsV2 = itemFormatsV2Result(),
+        vaultEpoch = vaultEpochResult(),
+    )
 
     var vaultEpoch: Int
         get() = prefs.getInt(KEY_VAULT_EPOCH, 0)
-        set(value) = prefs.edit().putInt(KEY_VAULT_EPOCH, value).apply()
+        set(value) = LegacyVaultSource.mutate {
+            prefs.edit().putInt(KEY_VAULT_EPOCH, value).apply()
+        }
 
     /**
      * Raise the stored epoch floor. Returns false when the server reports an
@@ -220,7 +283,7 @@ class VaultPrefs(context: Context) {
     }
 
     fun clearPairing() {
-        prefs.edit().clear().apply()
+        LegacyVaultSource.mutate { prefs.edit().clear().apply() }
     }
 
     private fun encrypt(value: String): String {

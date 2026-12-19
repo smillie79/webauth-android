@@ -107,7 +107,7 @@ class VaultRepositoryFilePersistenceTest {
         )
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            first.updateDeliveryState(signing.operationId, DeliveryState.DELIVERY_UNKNOWN),
+            first.updateDeliveryState(signing.operationId, DeliveryState.DELIVERY_UNKNOWN, deliveryId = "delivery-1"),
         )
         assertEquals(
             VaultRepository.PublicationResult.Published,
@@ -149,11 +149,60 @@ class VaultRepositoryFilePersistenceTest {
             assertNull(reopenedDb.vaultItemDao().find(scope.accountId, scope.vaultId, "delete-me"))
             assertEquals(
                 VaultRepository.StateUpdateResult.UPDATED,
-                reopened.updateDeliveryState("op-persisted-sign", DeliveryState.ACCEPTED, providerMessageId = "provider-1"),
+                reopened.updateDeliveryState("op-persisted-sign", DeliveryState.ACCEPTED, deliveryId = "delivery-1", providerMessageId = "provider-1"),
             )
             val reconciled = reopened.signingOperation("op-persisted-sign")!!
             assertEquals(SigningState.SIGNED.name, reconciled.signingState)
             assertEquals(DeliveryState.ACCEPTED.name, reconciled.deliveryState)
+        } finally {
+            reopenedDb.close()
+        }
+    }
+
+    @Test
+    fun deletedItemVersionSurvivesDatabaseReopenAndRejectsStaleSync() = runBlocking {
+        val firstDb = openDb()
+        val first = VaultRepository(firstDb, clock = { 1_000L })
+        assertEquals(
+            VaultRepository.ItemUpsertResult.APPLIED,
+            first.upsertItem(item("delete-persist", version = 10)),
+        )
+        assertEquals(
+            VaultRepository.DeletionIntentResult.Persisted,
+            first.recordDeletionIntent(scope, "op-persist-del", "delete-persist", "login", 10, "payload-del"),
+        )
+        first.markDeletionState("op-persist-del", DeletionState.SUBMITTED)
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            first.applyDeletionConfirmation("op-persist-del", serverVersion = 11),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            first.completeDeletionReconciliation("op-persist-del"),
+        )
+        assertNull(firstDb.deletionOperationDao().find("op-persist-del"))
+        firstDb.close()
+
+        val reopenedDb = openDb()
+        try {
+            val reopened = VaultRepository(reopenedDb, clock = { 2_000L })
+            assertNull(reopenedDb.vaultItemDao().find(scope.accountId, scope.vaultId, "delete-persist"))
+            val record = reopenedDb.itemVersionRecordDao()
+                .find(scope.accountId, scope.vaultId, "delete-persist")
+            assertNotNull(record)
+            assertEquals(11, record!!.highestDeletedVersion)
+
+            // P1-24/P1-26: stale sync after a completed deletion and DB reopen.
+            assertEquals(
+                VaultRepository.ItemUpsertResult.REJECTED_DELETED,
+                reopened.upsertItem(item("delete-persist", version = 10)),
+            )
+            assertEquals(
+                VaultRepository.ItemUpsertResult.REJECTED_DELETED,
+                reopened.upsertItem(item("delete-persist", version = 11)),
+            )
+            assertNull(reopenedDb.vaultItemDao().find(scope.accountId, scope.vaultId, "delete-persist"))
+            assertTrue(reopened.eligibleLocalItems(scope).isEmpty())
         } finally {
             reopenedDb.close()
         }

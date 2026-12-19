@@ -104,8 +104,47 @@ object DeletionStateMachine {
             to == DeletionState.REJECTED ||
             to == DeletionState.CONFLICT
         from == DeletionState.REJECTED -> to == DeletionState.RECONCILED
-        from == DeletionState.CONFLICT -> to == DeletionState.RECONCILIATION_REQUIRED ||
-            to == DeletionState.RECONCILED
+        // A conflict is unresolved until an authoritative server result is applied
+        // through resolveDeletionConflict() (D-29). It can never jump straight to RECONCILED.
+        from == DeletionState.CONFLICT -> to == DeletionState.RECONCILIATION_REQUIRED
+        else -> false
+    }
+}
+
+/**
+ * Storage authority during the legacy-cache -> Room transition (D-32).
+ * Legacy storage is authoritative until cutover commits ROOM_AUTHORITATIVE;
+ * cleanup/retirement is permitted only after that.
+ */
+enum class StorageAuthorityState {
+    NOT_STARTED,
+    IMPORTING,
+    SNAPSHOT_VERIFIED,
+    CUTOVER_PENDING,
+    ROOM_AUTHORITATIVE,
+    LEGACY_RETIRED;
+
+    val legacyAuthoritative: Boolean
+        get() = this == NOT_STARTED || this == IMPORTING ||
+            this == SNAPSHOT_VERIFIED || this == CUTOVER_PENDING
+
+    val roomAuthoritative: Boolean
+        get() = this == ROOM_AUTHORITATIVE || this == LEGACY_RETIRED
+}
+
+object StorageAuthorityStateMachine {
+    fun canTransition(from: StorageAuthorityState, to: StorageAuthorityState): Boolean = when {
+        from == to -> true
+        from == StorageAuthorityState.NOT_STARTED ->
+            to == StorageAuthorityState.IMPORTING || to == StorageAuthorityState.SNAPSHOT_VERIFIED
+        from == StorageAuthorityState.IMPORTING ->
+            to == StorageAuthorityState.SNAPSHOT_VERIFIED || to == StorageAuthorityState.NOT_STARTED
+        from == StorageAuthorityState.SNAPSHOT_VERIFIED ->
+            to == StorageAuthorityState.CUTOVER_PENDING || to == StorageAuthorityState.ROOM_AUTHORITATIVE
+        from == StorageAuthorityState.CUTOVER_PENDING ->
+            to == StorageAuthorityState.ROOM_AUTHORITATIVE
+        from == StorageAuthorityState.ROOM_AUTHORITATIVE ->
+            to == StorageAuthorityState.LEGACY_RETIRED
         else -> false
     }
 }

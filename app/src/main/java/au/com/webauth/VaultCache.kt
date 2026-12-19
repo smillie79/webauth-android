@@ -28,6 +28,10 @@ class VaultCache(context: Context) {
     private val prefs = context.getSharedPreferences("webauth_vault_cache", Context.MODE_PRIVATE)
 
     fun save(items: List<VaultItem>, vaultKey: ByteArray) {
+        LegacyVaultSource.mutate { saveLocked(items, vaultKey) }
+    }
+
+    private fun saveLocked(items: List<VaultItem>, vaultKey: ByteArray) {
         require(vaultKey.size == 32) { "Vault key must be 32 bytes." }
         val array = JSONArray()
         items.forEach { item ->
@@ -53,7 +57,16 @@ class VaultCache(context: Context) {
         prefs.edit().putString(KEY_CACHE, encryptOuter(payload)).apply()
     }
 
-    fun load(vaultKey: ByteArray? = null): List<VaultItem> {
+    fun load(vaultKey: ByteArray? = null): List<VaultItem> = readItems(vaultKey, rewriteLegacy = true)
+
+    /**
+     * Genuinely read-only reader for migration (D-37): never rewrites a legacy
+     * v1 cache entry back to v2 and never writes preferences.
+     */
+    fun loadReadOnly(vaultKey: ByteArray? = null): List<VaultItem> =
+        readItems(vaultKey, rewriteLegacy = false)
+
+    private fun readItems(vaultKey: ByteArray?, rewriteLegacy: Boolean): List<VaultItem> {
         // A locked vault has no key and gets no cache. The old Keystore-only
         // fallback is deliberately removed so a null session cannot read or
         // write weaker cache entries.
@@ -95,7 +108,8 @@ class VaultCache(context: Context) {
         }
         // Migrate legacy entries after a successful read. A migration write
         // failure must not discard the items that decrypted successfully.
-        if (legacy) runCatching { save(items, vaultKey) }
+        // The migration reader disables this rewrite (D-37).
+        if (legacy && rewriteLegacy) runCatching { save(items, vaultKey) }
         return items
     }
 
@@ -103,7 +117,16 @@ class VaultCache(context: Context) {
     fun hasStoredCache(): Boolean = prefs.contains(KEY_CACHE)
 
     fun clear() {
-        prefs.edit().clear().apply()
+        LegacyVaultSource.mutate { prefs.edit().clear().apply() }
+    }
+
+    /**
+     * Durable cleanup with a verified result (D-36): returns true only when the
+     * committed preferences no longer contain the legacy cache value.
+     */
+    fun clearDurably(): Boolean = LegacyVaultSource.mutate {
+        val committed = prefs.edit().clear().commit()
+        committed && !prefs.contains(KEY_CACHE)
     }
 
     private fun encryptOuter(value: String): String {

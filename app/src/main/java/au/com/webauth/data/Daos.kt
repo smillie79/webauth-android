@@ -91,3 +91,15 @@ interface DeliveryAttemptDao {
     @Upsert
     suspend fun upsert(attempt: DeliveryAttemptEntity)
 }
+
+@Dao
+interface ItemVersionRecordDao {
+    @Query("SELECT * FROM item_version_records WHERE account_id = :accountId AND vault_id = :vaultId AND item_id = :itemId")
+    suspend fun find(accountId: String, vaultId: String, itemId: String): ItemVersionRecordEntity?
+
+    @Query("SELECT * FROM item_version_records WHERE account_id = :accountId AND vault_id = :vaultId ORDER BY item_id")
+    suspend fun forScope(accountId: String, vaultId: String): List<ItemVersionRecordEntity>
+
+    @Upsert
+    suspend fun upsert(record: ItemVersionRecordEntity)
+}

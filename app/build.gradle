@@ -95,6 +95,10 @@ dependencies {
     androidTestImplementation 'androidx.test:core-ktx:1.6.1'
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 // Applied only when the real Firebase config is present. The app still compiles
 // and runs without it; push simply stays disabled until the WebAuth Firebase
 // Android app is registered and google-services.json is placed here.

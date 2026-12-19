@@ -44,8 +44,9 @@ This repository is the public source for the White Rabbit WebAuth Android client
 - Room transactional store and `VaultRepository` for encrypted item records, deletion operations, signing/delivery states, document publication revisions and sync metadata.
 - Operation payload binding (identical retry vs typed payload conflict); deletion intent-before-submit, transactional confirmation, rejection-restoration and reconciliation; separate monotonic signing and delivery states including `DELIVERY_UNKNOWN`; revision-guarded document publication.
 - `AtomicFiles` atomic replacement with no copy/delete fallback; mandatory signing selfie; transport error classification for oversized success/error responses.
-- **Legacy cache migration into Room**: deterministic account/vault scope (vault id bound to the vault key), transactional import with decrypt-and-compare verification, durable `migration_verified` marker written last, restart-safe retry after interruption, idempotent no-op after verification; the old encrypted cache is retained until a separate retryable cleanup (P1-12, P2-14).
-- 91 JVM unit tests and 45 Android instrumentation tests; combined coverage 28.8% line / 21.9% branch. D-15..D-21 and D-24..D-27 implementation-review defects fixed in repository/validation/tests (D-26 parser validation added; authoritative revision/digest pending backend); UI flow wiring, server contracts, genuine process-death and end-to-end P1 tests are still open.
+- **Legacy cache migration and storage authority**: deterministic account/vault scope (vault id bound to account + vault key), strict metadata results (Valid/Absent/Corrupt), transactional snapshot verification (`SNAPSHOT_VERIFIED`), changed-source `CUTOVER_PENDING`, final transactional cutover committing `ROOM_AUTHORITATIVE` last, `AwaitingInitialSync` for fresh installs, source-revision gate/retry, read-only legacy reader, and checked durable retirement (`LEGACY_RETIRED`) (P1-12, P1-28..P1-33, P2-14, P2-20..P2-22).
+- **D-28..D-37 review fixes**: persistent item deletion-version records (stale sync cannot resurrect deleted items), conflict resolution requiring an authoritative server result, historical delivery-ID reuse and unaddressed callbacks rejected, Room schema v2 with exported schema and explicit 1→2 migration.
+- 94 JVM unit tests and 57 Android instrumentation tests; combined coverage 34.2% line / 25.9% branch. D-15..D-21, D-24..D-27 and D-28..D-37 implementation-review defects fixed in repository/validation/tests (D-26 parser validation added; authoritative revision/digest pending backend); UI flow wiring, final production cutover, server contracts, genuine process-death and end-to-end P1 tests are still open.
 
 See [CHANGELOG.md](CHANGELOG.md), [docs/CONSISTENCY_ARCHITECTURE.md](docs/CONSISTENCY_ARCHITECTURE.md), [docs/BACKEND_CONTRACTS.md](docs/BACKEND_CONTRACTS.md) and [docs/TESTING.md](docs/TESTING.md).
 
@@ -70,8 +71,8 @@ The server is the enforcement point for authentication, authorisation, rate limi
 ## What this repository contains
 
 - The native Android client: `app/src/main/`
-- JVM unit tests: `app/src/test/` (91 unit tests)
-- Android instrumentation tests: `app/src/androidTest/` (45 tests)
+- JVM unit tests: `app/src/test/` (94 unit tests)
+- Android instrumentation tests: `app/src/androidTest/` (57 tests)
 - Gradle build configuration, wrapper and ProGuard rules
 - `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` and `.gitignore`
 - Public brand image and screenshots under `docs/`

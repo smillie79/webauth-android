@@ -106,3 +106,23 @@ data class DeliveryAttemptEntity(
     @ColumnInfo(name = "created_at") val createdAt: Long,
     @ColumnInfo(name = "updated_at") val updatedAt: Long,
 )
+
+/**
+ * Persistent per-item version history, independent of the deletion journal.
+ * A completed deletion removes the journal row but this record remains, so a
+ * delayed sync response at or below the deleted version cannot resurrect the
+ * item (D-28).
+ */
+@Entity(
+    tableName = "item_version_records",
+    primaryKeys = ["account_id", "vault_id", "item_id"],
+)
+data class ItemVersionRecordEntity(
+    @ColumnInfo(name = "account_id") val accountId: String,
+    @ColumnInfo(name = "vault_id") val vaultId: String,
+    @ColumnInfo(name = "item_id") val itemId: String,
+    @ColumnInfo(name = "highest_live_version") val highestLiveVersion: Int,
+    @ColumnInfo(name = "highest_deleted_version") val highestDeletedVersion: Int,
+    @ColumnInfo(name = "last_confirmed_epoch") val lastConfirmedEpoch: Int,
+    @ColumnInfo(name = "updated_at") val updatedAt: Long,
+)

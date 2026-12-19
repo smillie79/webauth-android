@@ -1,11 +1,14 @@
 package au.com.webauth.data
 
+import au.com.webauth.LegacyVaultSource
+import au.com.webauth.MetadataReadResult
 import au.com.webauth.VaultCache
 import au.com.webauth.VaultCacheException
 import au.com.webauth.VaultCrypto
 import au.com.webauth.VaultItem
 import au.com.webauth.VaultPrefs
 import au.com.webauth.consistency.OperationScope
+import au.com.webauth.consistency.StorageAuthorityState
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,7 +17,9 @@ import java.security.MessageDigest
 /**
  * Legacy SharedPreferences metadata captured before migrating the encrypted
  * cache into the Room transactional store. Values mirror the keys previously
- * stored in `webauth_vault`.
+ * stored in `webauth_vault`. [absentMetadataKeys] records which records were
+ * genuinely absent and therefore resolved under the explicit legacy
+ * compatibility policy (empty defaults) rather than read as empty.
  */
 data class LegacyVaultMetadata(
     val knownItemIds: Set<String> = emptySet(),
@@ -22,7 +27,64 @@ data class LegacyVaultMetadata(
     val itemLiveVersions: Map<String, Int> = emptyMap(),
     val itemFormatsV2: Map<String, Boolean> = emptyMap(),
     val vaultEpoch: Int = 0,
+    val absentMetadataKeys: Set<String> = emptySet(),
 )
+
+/**
+ * Strict view of the legacy metadata records (D-34). Corrupt records are never
+ * silently converted to empty maps.
+ */
+data class LegacyVaultMetadataRead(
+    val knownItemIds: MetadataReadResult<Set<String>>,
+    val itemVersions: MetadataReadResult<Map<String, Int>>,
+    val itemLiveVersions: MetadataReadResult<Map<String, Int>>,
+    val itemFormatsV2: MetadataReadResult<Map<String, Boolean>>,
+    val vaultEpoch: MetadataReadResult<Int>,
+) {
+    fun corruptReasons(): List<String> = buildList {
+        (knownItemIds as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
+        (itemVersions as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
+        (itemLiveVersions as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
+        (itemFormatsV2 as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
+        (vaultEpoch as? MetadataReadResult.Corrupt)?.let { add(it.reason) }
+    }
+
+    /**
+     * Returns the metadata using the explicit legacy compatibility policy:
+     * Absent records resolve to empty/default values and are recorded in
+     * [LegacyVaultMetadata.absentMetadataKeys]; Valid records are preserved;
+     * any Corrupt record returns null so migration verification is refused.
+     */
+    fun toMetadataOrNull(): LegacyVaultMetadata? {
+        if (corruptReasons().isNotEmpty()) return null
+        val absent = LinkedHashSet<String>()
+        fun <T> resolve(
+            name: String,
+            result: MetadataReadResult<T>,
+            default: T,
+        ): T = when (result) {
+            is MetadataReadResult.Valid -> result.value
+            MetadataReadResult.Absent -> {
+                absent.add(name)
+                default
+            }
+            is MetadataReadResult.Corrupt -> default
+        }
+        val known = resolve(LegacyMigrationMetadata.KNOWN_ITEM_IDS, knownItemIds, emptySet())
+        val versions = resolve(LegacyMigrationMetadata.ITEM_VERSIONS, itemVersions, emptyMap())
+        val live = resolve(LegacyMigrationMetadata.ITEM_LIVE_VERSIONS, itemLiveVersions, emptyMap())
+        val formats = resolve(LegacyMigrationMetadata.ITEM_FORMATS_V2, itemFormatsV2, emptyMap())
+        val epoch = resolve(LegacyMigrationMetadata.VAULT_EPOCH, vaultEpoch, 0)
+        return LegacyVaultMetadata(
+            knownItemIds = known,
+            itemVersions = versions,
+            itemLiveVersions = live,
+            itemFormatsV2 = formats,
+            vaultEpoch = epoch,
+            absentMetadataKeys = absent,
+        )
+    }
+}
 
 /**
  * Immutable input to a migration attempt: decrypted legacy cache items and the
@@ -67,6 +129,12 @@ object LegacyMigrationMetadata {
     const val ITEM_LIVE_VERSIONS = "item_live_versions"
     const val ITEM_FORMATS_V2 = "item_formats_v2"
     const val VAULT_EPOCH = "vault_epoch"
+    const val ABSENT_METADATA_KEYS = "absent_metadata_keys"
+    const val STORAGE_AUTHORITY_STATE = "storage_authority_state"
+    const val MIGRATION_SNAPSHOT_DIGEST = "migration_snapshot_digest"
+    const val MIGRATION_SOURCE_REVISION = "migration_source_revision"
+    const val MIGRATION_PENDING_DIGEST = "migration_pending_digest"
+    const val MIGRATION_CUTOVER_DETECTED_AT = "migration_cutover_detected_at"
     const val CURRENT_VERSION = "1"
 }
 
@@ -78,6 +146,7 @@ object LegacyMetadataCodec {
         LegacyMigrationMetadata.ITEM_LIVE_VERSIONS to encodeIntMap(metadata.itemLiveVersions),
         LegacyMigrationMetadata.ITEM_FORMATS_V2 to encodeBooleanMap(metadata.itemFormatsV2),
         LegacyMigrationMetadata.VAULT_EPOCH to metadata.vaultEpoch.toString(),
+        LegacyMigrationMetadata.ABSENT_METADATA_KEYS to encodeStringSet(metadata.absentMetadataKeys),
     )
 
     fun encodeStringSet(values: Set<String>): String =
@@ -95,39 +164,92 @@ object LegacyMetadataCodec {
         return obj.toString()
     }
 
-    fun decodeStringSet(raw: String?): Set<String> = try {
-        val array = JSONArray(raw ?: "[]")
-        (0 until array.length())
-            .mapNotNull { index -> array.optString(index, "").takeIf(String::isNotBlank) }
-            .toSet()
-    } catch (_: Exception) {
-        emptySet()
+    fun decodeStringSet(raw: String?): MetadataReadResult<Set<String>> {
+        if (raw == null) return MetadataReadResult.Absent
+        return try {
+            val array = JSONArray(raw)
+            val out = LinkedHashSet<String>()
+            for (index in 0 until array.length()) {
+                val value = array.optString(index, "")
+                if (value.isNotBlank()) out.add(value)
+            }
+            MetadataReadResult.Valid(out)
+        } catch (exc: Exception) {
+            MetadataReadResult.Corrupt("string set: ${exc.message ?: "invalid JSON"}")
+        }
     }
 
-    fun decodeIntMap(raw: String?): Map<String, Int> = try {
-        val obj = JSONObject(raw ?: "{}")
-        val out = LinkedHashMap<String, Int>()
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val key = keys.next()
-            out[key] = obj.optInt(key, 0)
+    fun decodeIntMap(raw: String?): MetadataReadResult<Map<String, Int>> {
+        if (raw == null) return MetadataReadResult.Absent
+        return try {
+            val obj = JSONObject(raw)
+            val out = LinkedHashMap<String, Int>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = obj.get(key)
+                if (value !is Number) {
+                    return MetadataReadResult.Corrupt("int map $key is not a number")
+                }
+                out[key] = value.toInt()
+            }
+            MetadataReadResult.Valid(out.toSortedMap())
+        } catch (exc: Exception) {
+            MetadataReadResult.Corrupt("int map: ${exc.message ?: "invalid JSON"}")
         }
-        out.toSortedMap()
-    } catch (_: Exception) {
-        emptyMap()
     }
 
-    fun decodeBooleanMap(raw: String?): Map<String, Boolean> = try {
-        val obj = JSONObject(raw ?: "{}")
-        val out = LinkedHashMap<String, Boolean>()
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val key = keys.next()
-            out[key] = obj.optBoolean(key, false)
+    fun decodeBooleanMap(raw: String?): MetadataReadResult<Map<String, Boolean>> {
+        if (raw == null) return MetadataReadResult.Absent
+        return try {
+            val obj = JSONObject(raw)
+            val out = LinkedHashMap<String, Boolean>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = obj.get(key)
+                if (value !is Boolean) {
+                    return MetadataReadResult.Corrupt("boolean map $key is not a boolean")
+                }
+                out[key] = value
+            }
+            MetadataReadResult.Valid(out.toSortedMap())
+        } catch (exc: Exception) {
+            MetadataReadResult.Corrupt("boolean map: ${exc.message ?: "invalid JSON"}")
         }
-        out.toSortedMap()
-    } catch (_: Exception) {
-        emptyMap()
+    }
+}
+
+/** Deterministic digest of a legacy snapshot; changes when any item or metadata changes (D-32). */
+object LegacySnapshotDigest {
+    private const val HEADER = "webauth-legacy-snapshot-v1\n"
+
+    fun compute(snapshot: LegacyVaultSnapshot): String {
+        val out = StringBuilder(HEADER)
+        fun field(name: String, value: String?) {
+            val text = value ?: "<null>"
+            out.append(name).append('=').append(text.length).append(':').append(text).append('\n')
+        }
+        snapshot.items.sortedBy { it.id }.forEach { item ->
+            field("item.id", item.id)
+            field("item.type", item.type)
+            field("item.version", item.version.toString())
+            field("item.title", item.title)
+            field("item.username", item.username)
+            field("item.password", item.password)
+            field("item.url", item.url)
+            field("item.notes", item.notes)
+            field("item.folder", item.folder)
+        }
+        val meta = snapshot.metadata
+        field("meta.known", meta.knownItemIds.sorted().joinToString("\u0000"))
+        field("meta.versions", meta.itemVersions.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" })
+        field("meta.live", meta.itemLiveVersions.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" })
+        field("meta.formats", meta.itemFormatsV2.toSortedMap().entries.joinToString("\u0000") { "${it.key}=${it.value}" })
+        field("meta.epoch", meta.vaultEpoch.toString())
+        field("meta.absent", meta.absentMetadataKeys.sorted().joinToString("\u0000"))
+        val digest = MessageDigest.getInstance("SHA-256").digest(out.toString().toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 }
 
@@ -166,58 +288,136 @@ object VaultItemCodec {
     }
 }
 
-/** Snapshot of the legacy preference metadata tracked alongside the cache. */
-fun VaultPrefs.legacyMetadata(): LegacyVaultMetadata = LegacyVaultMetadata(
-    knownItemIds = knownItemIds(),
-    itemVersions = itemVersions(),
-    itemLiveVersions = itemLiveVersions(),
-    itemFormatsV2 = itemFormatsV2(),
-    vaultEpoch = vaultEpoch,
-)
+sealed interface AuthorityStateResult {
+    data class Known(val state: StorageAuthorityState) : AuthorityStateResult
+    data object NotStarted : AuthorityStateResult
+    data class Corrupt(val raw: String) : AuthorityStateResult
+}
 
 sealed interface MigrationCheck {
     /** No account identity yet; the caller continues on the legacy path. */
     data object Skipped : MigrationCheck
+    /** No legacy cache exists yet; fresh install waits for first sync (D-33). */
+    data object AwaitingInitialSync : MigrationCheck
+    /** First snapshot imported and verified; legacy storage is still authoritative. */
+    data class SnapshotVerified(val itemCount: Int) : MigrationCheck
+    /** Snapshot already verified and the legacy source has not changed since. */
     data object AlreadyVerified : MigrationCheck
-    data class Verified(val itemCount: Int) : MigrationCheck
+    /** Legacy source changed after snapshot verification; final cutover reconciliation is required. */
+    data object CutoverPending : MigrationCheck
+    /** Room is authoritative; only retirement/cleanup may remain. */
+    data class AlreadyAuthoritative(val state: StorageAuthorityState) : MigrationCheck
     data class Failed(val detail: String) : MigrationCheck
 }
 
 /**
- * Startup coordinator for the one-way cache migration. It never modifies the
- * legacy store: migration writes only to Room, and the old cache is retained
- * as a rollback copy until a separate, retryable cleanup is invoked after the
- * verified marker exists.
+ * Startup coordinator for the one-way cache migration.
+ *
+ * Legacy storage remains authoritative throughout snapshot verification and
+ * cutover (D-32). The coordinator:
+ * - refuses migration on corrupt metadata (D-34);
+ * - returns AwaitingInitialSync when no legacy cache exists yet (D-33);
+ * - captures cache + metadata under the application-wide legacy source gate and
+ *   captures the source revision, retrying if the source changed during commit
+ *   (D-35);
+ * - uses the read-only cache reader, which never rewrites legacy entries (D-37).
  */
 class LegacyVaultMigrationCoordinator(
     private val repository: VaultRepository,
     private val cache: VaultCache,
     private val prefs: VaultPrefs,
+    private val maxAttempts: Int = 3,
 ) {
+    private data class CapturedSource(
+        val hasStoredCache: Boolean,
+        val items: List<VaultItem>,
+        val metadataRead: LegacyVaultMetadataRead,
+    )
+
     suspend fun ensureMigrated(vaultKey: ByteArray): MigrationCheck {
         val scope = VaultScopeIdentity.forVault(prefs.email, vaultKey) ?: return MigrationCheck.Skipped
         try {
-            if (repository.migrationVerified(scope)) return MigrationCheck.AlreadyVerified
-            val items = if (cache.hasStoredCache()) cache.load(vaultKey) else emptyList()
-            val snapshot = LegacyVaultSnapshot(items, prefs.legacyMetadata())
-            return when (val result = repository.migrateLegacySnapshot(scope, vaultKey, snapshot)) {
-                is VaultRepository.MigrationResult.Completed ->
-                    MigrationCheck.Verified(result.itemCount)
-                VaultRepository.MigrationResult.AlreadyMigrated ->
-                    MigrationCheck.AlreadyVerified
-                is VaultRepository.MigrationResult.InvalidSnapshot ->
-                    MigrationCheck.Failed(result.detail)
-                is VaultRepository.MigrationResult.VerificationFailed ->
-                    MigrationCheck.Failed(result.detail)
-                is VaultRepository.MigrationResult.PersistenceFailed ->
-                    MigrationCheck.Failed(result.error.message ?: "Local consistency store could not be written.")
+            repeat(maxAttempts) {
+                val authority = repository.authorityState(scope)
+                if (authority is AuthorityStateResult.Corrupt) {
+                    return MigrationCheck.Failed(
+                        "Unrecognised storage authority state '${authority.raw}'.",
+                    )
+                }
+                val state = (authority as? AuthorityStateResult.Known)?.state
+                    ?: StorageAuthorityState.NOT_STARTED
+                if (state.roomAuthoritative) return MigrationCheck.AlreadyAuthoritative(state)
+                if (state == StorageAuthorityState.CUTOVER_PENDING) return MigrationCheck.CutoverPending
+
+                var cacheFailure: VaultCacheException? = null
+                val (revision, captured) = LegacyVaultSource.read {
+                    val present = cache.hasStoredCache()
+                    val items = if (present) {
+                        try {
+                            cache.loadReadOnly(vaultKey)
+                        } catch (exc: VaultCacheException) {
+                            cacheFailure = exc
+                            emptyList()
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    CapturedSource(
+                        hasStoredCache = present,
+                        items = items,
+                        metadataRead = prefs.legacyMetadataRead(),
+                    )
+                }
+                cacheFailure?.let {
+                    return MigrationCheck.Failed(
+                        it.message ?: "The saved local vault cache could not be read.",
+                    )
+                }
+                if (!captured.hasStoredCache) {
+                    return if (state == StorageAuthorityState.NOT_STARTED ||
+                        state == StorageAuthorityState.IMPORTING
+                    ) {
+                        MigrationCheck.AwaitingInitialSync
+                    } else {
+                        MigrationCheck.Failed("Legacy cache is missing while storage state is $state.")
+                    }
+                }
+                val metadata = captured.metadataRead.toMetadataOrNull()
+                    ?: return MigrationCheck.Failed(
+                        "Legacy metadata is corrupt: " +
+                            captured.metadataRead.corruptReasons().joinToString("; "),
+                    )
+                val snapshot = LegacyVaultSnapshot(captured.items, metadata)
+                val result = repository.migrateLegacySnapshot(scope, vaultKey, snapshot, revision)
+                if (LegacyVaultSource.currentRevision() != revision) {
+                    // The legacy source changed while the Room transaction ran;
+                    // retry from a fresh, consistent capture (D-35).
+                    return@repeat
+                }
+                return when (result) {
+                    is VaultRepository.MigrationResult.Completed ->
+                        MigrationCheck.SnapshotVerified(result.itemCount)
+                    VaultRepository.MigrationResult.AlreadyVerified ->
+                        MigrationCheck.AlreadyVerified
+                    is VaultRepository.MigrationResult.CutoverPending ->
+                        MigrationCheck.CutoverPending
+                    VaultRepository.MigrationResult.AlreadyAuthoritative ->
+                        MigrationCheck.AlreadyAuthoritative(state)
+                    VaultRepository.MigrationResult.SourceChanged ->
+                        return@repeat
+                    is VaultRepository.MigrationResult.InvalidSnapshot ->
+                        MigrationCheck.Failed(result.detail)
+                    is VaultRepository.MigrationResult.VerificationFailed ->
+                        MigrationCheck.Failed(result.detail)
+                    is VaultRepository.MigrationResult.PersistenceFailed ->
+                        MigrationCheck.Failed(
+                            result.error.message ?: "Local consistency store could not be written.",
+                        )
+                }
             }
+            return MigrationCheck.Failed("Legacy cache changed repeatedly during migration capture.")
         } catch (exc: CancellationException) {
             throw exc
-        } catch (exc: VaultCacheException) {
-            // Corrupt legacy cache: leave it untouched for the existing cache
-            // error path and do not mark migration verified.
-            return MigrationCheck.Failed(exc.message ?: "The saved local vault cache could not be read.")
         } catch (exc: Exception) {
             return MigrationCheck.Failed(exc.message ?: "Local consistency store migration failed.")
         }

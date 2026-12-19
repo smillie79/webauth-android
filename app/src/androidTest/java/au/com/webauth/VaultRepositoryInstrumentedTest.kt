@@ -266,7 +266,10 @@ class VaultRepositoryInstrumentedTest {
         )
         assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateDeliveryState("sign-1", DeliveryState.SENDING))
         // Mail may have accepted, then the service crashed before recording acceptance.
-        assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateDeliveryState("sign-1", DeliveryState.DELIVERY_UNKNOWN))
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-1", DeliveryState.DELIVERY_UNKNOWN, deliveryId = "delivery-1"),
+        )
         var op = repo.signingOperation("sign-1")!!
         assertEquals(SigningState.SIGNED.name, op.signingState)
         assertEquals(DeliveryState.DELIVERY_UNKNOWN.name, op.deliveryState)
@@ -275,7 +278,7 @@ class VaultRepositoryInstrumentedTest {
         // Reconciliation accepts delivery; signing is untouched.
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.updateDeliveryState("sign-1", DeliveryState.ACCEPTED, providerMessageId = "provider-1"),
+            repo.updateDeliveryState("sign-1", DeliveryState.ACCEPTED, deliveryId = "delivery-1", providerMessageId = "provider-1"),
         )
         op = repo.signingOperation("sign-1")!!
         assertEquals(SigningState.SIGNED.name, op.signingState)
@@ -370,7 +373,7 @@ class VaultRepositoryInstrumentedTest {
         )
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.updateDeliveryState("sign-processing", DeliveryState.ACCEPTED, providerMessageId = "p-proc"),
+            repo.updateDeliveryState("sign-processing", DeliveryState.ACCEPTED, deliveryId = "d-proc", providerMessageId = "p-proc"),
         )
     }
 
@@ -572,7 +575,7 @@ class VaultRepositoryInstrumentedTest {
         assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateDeliveryState("sign-d27", DeliveryState.SENDING))
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.updateDeliveryState("sign-d27", DeliveryState.FAILED, reasonCode = "smtp_failed"),
+            repo.updateDeliveryState("sign-d27", DeliveryState.FAILED, deliveryId = "delivery-1", reasonCode = "smtp_failed"),
         )
         // A definitive failure may retry with a new delivery ID; the old attempt is retained.
         assertEquals(
@@ -586,12 +589,12 @@ class VaultRepositoryInstrumentedTest {
         assertEquals(VaultRepository.StateUpdateResult.UPDATED, repo.updateDeliveryState("sign-d27", DeliveryState.SENDING))
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.updateDeliveryState("sign-d27", DeliveryState.ACCEPTED, providerMessageId = "provider-2"),
+            repo.updateDeliveryState("sign-d27", DeliveryState.ACCEPTED, deliveryId = "delivery-2", providerMessageId = "provider-2"),
         )
         // Established delivery/provider identifiers cannot be replaced.
         assertEquals(
             VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
-            repo.updateDeliveryState("sign-d27", DeliveryState.ACCEPTED, providerMessageId = "provider-other"),
+            repo.updateDeliveryState("sign-d27", DeliveryState.ACCEPTED, deliveryId = "delivery-2", providerMessageId = "provider-other"),
         )
         assertEquals(
             VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
@@ -619,7 +622,7 @@ class VaultRepositoryInstrumentedTest {
         repo.updateDeliveryState("sign-d27b", DeliveryState.SENDING)
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.updateDeliveryState("sign-d27b", DeliveryState.DELIVERY_UNKNOWN),
+            repo.updateDeliveryState("sign-d27b", DeliveryState.DELIVERY_UNKNOWN, deliveryId = "delivery-b"),
         )
         // DELIVERY_UNKNOWN must be reconciled, not retried as a new attempt.
         assertEquals(
@@ -628,16 +631,16 @@ class VaultRepositoryInstrumentedTest {
         )
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED),
+            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED, deliveryId = "delivery-b"),
         )
         assertEquals(
             VaultRepository.StateUpdateResult.UPDATED,
-            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED, providerMessageId = "provider-b"),
+            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED, deliveryId = "delivery-b", providerMessageId = "provider-b"),
         )
         assertEquals("provider-b", repo.signingOperation("sign-d27b")!!.providerMessageId)
         assertEquals(
             VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
-            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED, providerMessageId = "provider-c"),
+            repo.updateDeliveryState("sign-d27b", DeliveryState.ACCEPTED, deliveryId = "delivery-b", providerMessageId = "provider-c"),
         )
     }
 
@@ -726,5 +729,205 @@ class VaultRepositoryInstrumentedTest {
         val stored = repo.metadata(scope, "migration_verified")
         assertEquals("1", stored)
         assertFalse(stored.isNullOrBlank())
+    }
+
+    @Test
+    fun staleSyncResponseAfterCompletedDeletionReconciliationCannotResurrectItem() = runBlocking {
+        repo.upsertItem(item("d28-item", version = 10))
+        repo.recordDeletionIntent(scope, "op-d28", "d28-item", "login", 10, "payload-d28")
+        repo.markDeletionState("op-d28", DeletionState.SUBMITTED)
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.applyDeletionConfirmation("op-d28", serverVersion = 11),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.completeDeletionReconciliation("op-d28"),
+        )
+        assertNull(db.deletionOperationDao().find("op-d28"))
+
+        // The journal row is gone, but the persisted deletion version remains (D-28).
+        assertEquals(
+            VaultRepository.ItemUpsertResult.REJECTED_DELETED,
+            repo.upsertItem(item("d28-item", version = 9).copy(ciphertext = "stale-9")),
+        )
+        assertEquals(
+            VaultRepository.ItemUpsertResult.REJECTED_DELETED,
+            repo.upsertItem(item("d28-item", version = 10).copy(ciphertext = "stale-10")),
+        )
+        assertEquals(
+            VaultRepository.ItemUpsertResult.REJECTED_DELETED,
+            repo.upsertItem(item("d28-item", version = 11).copy(ciphertext = "stale-11")),
+        )
+        assertNull(db.vaultItemDao().find(scope.accountId, scope.vaultId, "d28-item"))
+        assertTrue(repo.eligibleLocalItems(scope).isEmpty())
+
+        // A strictly newer authoritative recreation (12 > deleted 11) is allowed.
+        assertEquals(
+            VaultRepository.ItemUpsertResult.APPLIED,
+            repo.upsertItem(item("d28-item", version = 12).copy(ciphertext = "restored-12")),
+        )
+        assertEquals(12, db.vaultItemDao().find(scope.accountId, scope.vaultId, "d28-item")!!.version)
+        assertEquals(1, repo.eligibleLocalItems(scope).size)
+    }
+
+    @Test
+    fun unresolvedConflictCannotBeReconciledWithoutAuthoritativeResolution() = runBlocking {
+        repo.upsertItem(item("d29-item", version = 6))
+        repo.recordDeletionIntent(scope, "op-d29", "d29-item", "login", 6, "payload-d29")
+        repo.markDeletionState("op-d29", DeletionState.SUBMITTED)
+        val conflicting = item("d29-item", version = 6).copy(ciphertext = "different-content")
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.rejectDeletionAndRestore("op-d29", conflicting, "policy", "rejected"),
+        )
+        assertEquals(DeletionState.CONFLICT.name, db.deletionOperationDao().find("op-d29")!!.state)
+        assertTrue("d29-item" in repo.quarantinedItemIds(scope))
+
+        // Direct reconciliation of an unresolved conflict is rejected (D-29).
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.completeDeletionReconciliation("op-d29"),
+        )
+        assertEquals(DeletionState.CONFLICT.name, db.deletionOperationDao().find("op-d29")!!.state)
+        // Resolution without an authoritative server result is rejected.
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.resolveDeletionConflict("op-d29", VaultRepository.DeletionConflictOutcome.ITEM_EXISTS_ON_SERVER),
+        )
+        // Wrong scope is rejected.
+        val wrongScope = item("d29-item", version = 7).copy(vaultId = "other-vault")
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.resolveDeletionConflict(
+                "op-d29",
+                VaultRepository.DeletionConflictOutcome.ITEM_EXISTS_ON_SERVER,
+                authoritativeItem = wrongScope,
+            ),
+        )
+
+        // Authoritative newer item resolves the conflict and releases quarantine.
+        val authoritative = item("d29-item", version = 7).copy(ciphertext = "authoritative-v7")
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.resolveDeletionConflict(
+                "op-d29",
+                VaultRepository.DeletionConflictOutcome.ITEM_EXISTS_ON_SERVER,
+                authoritativeItem = authoritative,
+            ),
+        )
+        val resolved = db.deletionOperationDao().find("op-d29")!!
+        assertEquals(DeletionState.REJECTED.name, resolved.state)
+        assertEquals("conflict_resolved_item_exists", resolved.reasonCode)
+        assertEquals(7, db.vaultItemDao().find(scope.accountId, scope.vaultId, "d29-item")!!.version)
+        assertFalse("d29-item" in repo.quarantinedItemIds(scope))
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.completeDeletionReconciliation("op-d29"),
+        )
+        assertNull(db.deletionOperationDao().find("op-d29"))
+
+        // Deletion-confirmed resolution path records a tombstone and removes the item.
+        repo.upsertItem(item("d29-delete", version = 5))
+        repo.recordDeletionIntent(scope, "op-d29-del", "d29-delete", "login", 5, "payload-del")
+        repo.markDeletionState("op-d29-del", DeletionState.SUBMITTED)
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.rejectDeletionAndRestore(
+                "op-d29-del",
+                item("d29-delete", version = 5).copy(ciphertext = "conflict"),
+                "policy",
+                "rejected",
+            ),
+        )
+        assertEquals(DeletionState.CONFLICT.name, db.deletionOperationDao().find("op-d29-del")!!.state)
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.resolveDeletionConflict(
+                "op-d29-del",
+                VaultRepository.DeletionConflictOutcome.DELETION_CONFIRMED_ON_SERVER,
+                authoritativeItem = item("d29-delete", version = 7),
+                serverVersion = 7,
+            ),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.resolveDeletionConflict(
+                "op-d29-del",
+                VaultRepository.DeletionConflictOutcome.DELETION_CONFIRMED_ON_SERVER,
+                serverVersion = 7,
+            ),
+        )
+        assertEquals(DeletionState.CONFIRMED.name, db.deletionOperationDao().find("op-d29-del")!!.state)
+        assertNull(db.vaultItemDao().find(scope.accountId, scope.vaultId, "d29-delete"))
+        assertEquals(
+            VaultRepository.ItemUpsertResult.REJECTED_DELETED,
+            repo.upsertItem(item("d29-delete", version = 7)),
+        )
+    }
+
+    @Test
+    fun historicalDeliveryIdReuseAndDelayedCallbacksAreRejected() = runBlocking {
+        fun signing(op: String) = SigningOperationEntity(
+            operationId = op,
+            accountId = scope.accountId,
+            vaultId = scope.vaultId,
+            payloadHash = "payload-$op",
+            documentDigest = "doc-$op",
+            photoDigest = "photo-$op",
+            encryptedMetadata = "meta-$op",
+            signingState = SigningState.PREPARED.name,
+            deliveryState = DeliveryState.NOT_REQUESTED.name,
+            createdAt = 1_000L,
+            updatedAt = 1_000L,
+        )
+        assertEquals(VaultRepository.SigningCreateResult.Persisted, repo.createSigningOperation(signing("sign-d30")))
+        repo.updateSigningState("sign-d30", SigningState.PROCESSING)
+        repo.completeSigning("sign-d30", "doc-d30", "hash-d30", "https://verify.example/d30")
+        repo.updateDeliveryState("sign-d30", DeliveryState.QUEUED, deliveryId = "attempt-a")
+        repo.updateDeliveryState("sign-d30", DeliveryState.SENDING)
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-d30", DeliveryState.FAILED, deliveryId = "attempt-a"),
+        )
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.startDeliveryRetry("sign-d30", "attempt-b"),
+        )
+        repo.updateDeliveryState("sign-d30", DeliveryState.SENDING)
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.updateDeliveryState("sign-d30", DeliveryState.FAILED, deliveryId = "attempt-b"),
+        )
+        // Reusing the first attempt's delivery ID is rejected (P2-17).
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.startDeliveryRetry("sign-d30", "attempt-a"),
+        )
+
+        assertEquals(
+            VaultRepository.StateUpdateResult.UPDATED,
+            repo.startDeliveryRetry("sign-d30", "attempt-c"),
+        )
+        repo.updateDeliveryState("sign-d30", DeliveryState.SENDING)
+        // Delayed callback from an earlier attempt must not touch the current attempt (P1-27).
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.updateDeliveryState(
+                "sign-d30",
+                DeliveryState.ACCEPTED,
+                deliveryId = "attempt-a",
+                providerMessageId = "old-provider",
+            ),
+        )
+        // Outcome callbacks without an attempt ID are rejected too.
+        assertEquals(
+            VaultRepository.StateUpdateResult.REJECTED_REGRESSION,
+            repo.updateDeliveryState("sign-d30", DeliveryState.ACCEPTED, providerMessageId = "no-id"),
+        )
+        val op = repo.signingOperation("sign-d30")!!
+        assertEquals(DeliveryState.SENDING.name, op.deliveryState)
+        assertEquals("attempt-c", op.deliveryId)
+        assertNull(op.providerMessageId)
     }
 }

@@ -2,6 +2,7 @@ package au.com.webauth.data
 
 import android.content.Context
 import androidx.room.withTransaction
+import au.com.webauth.LegacyVaultSource
 import au.com.webauth.VaultItem
 import au.com.webauth.consistency.DeletionState
 import au.com.webauth.consistency.DeletionStateMachine
@@ -14,6 +15,8 @@ import au.com.webauth.consistency.OperationScope
 import au.com.webauth.consistency.PublicationDecision
 import au.com.webauth.consistency.SigningState
 import au.com.webauth.consistency.SigningStateMachine
+import au.com.webauth.consistency.StorageAuthorityState
+import au.com.webauth.consistency.StorageAuthorityStateMachine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -78,6 +81,15 @@ class VaultRepository(
         IDEMPOTENT,
         PRESERVED_LOCAL,
         CONFLICT,
+        /** Incoming version is at or below the persisted deleted version (D-28). */
+        REJECTED_DELETED,
+    }
+
+    enum class DeletionConflictOutcome {
+        /** Authoritative server result shows the item still exists. */
+        ITEM_EXISTS_ON_SERVER,
+        /** Authoritative server result confirms the deletion. */
+        DELETION_CONFIRMED_ON_SERVER,
     }
 
     sealed interface PublicationResult {
@@ -90,20 +102,37 @@ class VaultRepository(
 
     sealed interface MigrationResult {
         data class Completed(val itemCount: Int) : MigrationResult
-        data object AlreadyMigrated : MigrationResult
+        data object AlreadyVerified : MigrationResult
+        data class CutoverPending(val pendingDigest: String) : MigrationResult
+        data object AlreadyAuthoritative : MigrationResult
         data class InvalidSnapshot(val detail: String) : MigrationResult
         data class VerificationFailed(val detail: String) : MigrationResult
+        /** Legacy source revision changed before commit; caller must recapture and retry (D-35). */
+        data object SourceChanged : MigrationResult
         data class PersistenceFailed(val error: Throwable) : MigrationResult
+    }
+
+    sealed interface CutoverResult {
+        data class Completed(val itemCount: Int, val deletedCount: Int) : CutoverResult
+        data object AlreadyAuthoritative : CutoverResult
+        data class NotReady(val state: StorageAuthorityState) : CutoverResult
+        data class VerificationFailed(val detail: String) : CutoverResult
+        /** Legacy source revision changed before commit; caller must recapture and retry. */
+        data object SourceChanged : CutoverResult
+        data class PersistenceFailed(val error: Throwable) : CutoverResult
     }
 
     sealed interface LegacyCleanupResult {
         data object Cleared : LegacyCleanupResult
-        data object NotVerified : LegacyCleanupResult
+        data class NotAuthoritative(val state: StorageAuthorityState) : LegacyCleanupResult
         data class CleanupFailed(val error: Throwable) : LegacyCleanupResult
     }
 
     /** Aborts a migration transaction so writes roll back before reporting failure. */
     private class MigrationAbort(val failure: MigrationResult) : Exception(failure.toString())
+
+    /** Aborts a cutover transaction so writes roll back before reporting failure. */
+    private class CutoverAbort(val failure: CutoverResult) : Exception(failure.toString())
 
     /**
      * Record a deletion intent durably BEFORE submitting to the server. If this
@@ -334,6 +363,15 @@ class VaultRepository(
                             existing.itemId,
                             serverVersion,
                         )
+                        recordVersionState(
+                            accountId = existing.accountId,
+                            vaultId = existing.vaultId,
+                            itemId = existing.itemId,
+                            liveVersion = localItem?.version ?: 0,
+                            deletedVersion = serverVersion,
+                            epoch = 0,
+                            now = clock(),
+                        )
                         return@withTransaction StateUpdateResult.UNCHANGED
                     }
                     if (localItem != null && localItem.version > serverVersion) {
@@ -342,6 +380,15 @@ class VaultRepository(
                         if (!DeletionStateMachine.canTransition(current, DeletionState.RECONCILIATION_REQUIRED)) {
                             return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                         }
+                        recordVersionState(
+                            accountId = existing.accountId,
+                            vaultId = existing.vaultId,
+                            itemId = existing.itemId,
+                            liveVersion = localItem.version,
+                            deletedVersion = 0,
+                            epoch = 0,
+                            now = clock(),
+                        )
                         db.deletionOperationDao().upsert(
                             existing.copy(
                                 state = DeletionState.RECONCILIATION_REQUIRED.name,
@@ -363,6 +410,16 @@ class VaultRepository(
                         existing.vaultId,
                         existing.itemId,
                         serverVersion,
+                    )
+                    // Persist the deletion version independently of the journal row (D-28).
+                    recordVersionState(
+                        accountId = existing.accountId,
+                        vaultId = existing.vaultId,
+                        itemId = existing.itemId,
+                        liveVersion = localItem?.version ?: 0,
+                        deletedVersion = serverVersion,
+                        epoch = 0,
+                        now = clock(),
                     )
                     faults.afterWriteBeforeCommit("deletion_confirm")
                     db.deletionOperationDao().upsert(
@@ -428,19 +485,55 @@ class VaultRepository(
                         when (decision) {
                             ItemVersionDecision.APPLY_INCOMING -> {
                                 db.vaultItemDao().upsert(authoritativeItem)
+                                recordVersionState(
+                                    accountId = existing.accountId,
+                                    vaultId = existing.vaultId,
+                                    itemId = existing.itemId,
+                                    liveVersion = authoritativeItem.version,
+                                    deletedVersion = 0,
+                                    epoch = 0,
+                                    now = clock(),
+                                )
                             }
                             ItemVersionDecision.IDEMPOTENT -> {
                                 // Equal version and identical content: no write needed.
+                                recordVersionState(
+                                    accountId = existing.accountId,
+                                    vaultId = existing.vaultId,
+                                    itemId = existing.itemId,
+                                    liveVersion = authoritativeItem.version,
+                                    deletedVersion = 0,
+                                    epoch = 0,
+                                    now = clock(),
+                                )
                             }
                             ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING -> {
                                 targetState = DeletionState.REJECTED
                                 finalReasonCode = "local_newer_version_preserved"
                                 finalReasonMessage = "Preserved local item version ${localItem!!.version}; rejection carried version ${authoritativeItem.version}"
+                                recordVersionState(
+                                    accountId = existing.accountId,
+                                    vaultId = existing.vaultId,
+                                    itemId = existing.itemId,
+                                    liveVersion = localItem.version,
+                                    deletedVersion = 0,
+                                    epoch = 0,
+                                    now = clock(),
+                                )
                             }
                             ItemVersionDecision.CONFLICT_EQUAL_VERSION -> {
                                 targetState = DeletionState.CONFLICT
                                 finalReasonCode = "authoritative_content_conflict"
                                 finalReasonMessage = "Equal item version ${authoritativeItem.version} with different authoritative content"
+                                recordVersionState(
+                                    accountId = existing.accountId,
+                                    vaultId = existing.vaultId,
+                                    itemId = existing.itemId,
+                                    liveVersion = localItem?.version ?: authoritativeItem.version,
+                                    deletedVersion = 0,
+                                    epoch = 0,
+                                    now = clock(),
+                                )
                             }
                         }
                     }
@@ -466,7 +559,12 @@ class VaultRepository(
         }
     }
 
-    /** Mark a resolved deletion as reconciled and remove the completed journal row. */
+    /**
+     * Mark a resolved deletion as reconciled and remove the completed journal
+     * row. Unresolved states (CONFLICT, RECONCILIATION_REQUIRED, SUBMITTED,
+     * INTENT) cannot be reconciled directly (D-29); they must first go through
+     * resolveDeletionConflict() with an authoritative server result.
+     */
     suspend fun completeDeletionReconciliation(operationId: String): StateUpdateResult =
         withContext(Dispatchers.IO) {
             try {
@@ -474,8 +572,12 @@ class VaultRepository(
                     db.withTransaction {
                         val existing = db.deletionOperationDao().find(operationId)
                             ?: return@withTransaction StateUpdateResult.NOT_FOUND
-                        val current = DeletionState.valueOf(existing.state)
+                        val current = deletionStateOrNull(existing)
+                            ?: return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                         if (current != DeletionState.RECONCILED) {
+                            if (current != DeletionState.CONFIRMED && current != DeletionState.REJECTED) {
+                                return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
                             if (!DeletionStateMachine.canTransition(current, DeletionState.RECONCILED)) {
                                 return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                             }
@@ -495,8 +597,182 @@ class VaultRepository(
             }
         }
 
+    /**
+     * Dedicated conflict-resolution transaction (D-29). Requires an authoritative
+     * server result, validates account/vault/item scope, applies version ordering,
+     * updates the local item or deletion marker and records the resolution.
+     * Quarantine is released only after this transaction commits.
+     */
+    suspend fun resolveDeletionConflict(
+        operationId: String,
+        outcome: DeletionConflictOutcome,
+        authoritativeItem: VaultItemEntity? = null,
+        serverVersion: Int? = null,
+        confirmedEpoch: Int = 0,
+    ): StateUpdateResult = withContext(Dispatchers.IO) {
+        try {
+            mutex.withLock {
+                db.withTransaction {
+                    val existing = db.deletionOperationDao().find(operationId)
+                        ?: return@withTransaction StateUpdateResult.NOT_FOUND
+                    val current = deletionStateOrNull(existing)
+                        ?: return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    if (current != DeletionState.CONFLICT) {
+                        val resolvedEarlier = (current == DeletionState.REJECTED || current == DeletionState.CONFIRMED) &&
+                            existing.reasonCode?.startsWith("conflict_resolved_") == true
+                        return@withTransaction if (resolvedEarlier) {
+                            StateUpdateResult.UNCHANGED
+                        } else {
+                            StateUpdateResult.REJECTED_REGRESSION
+                        }
+                    }
+                    if (!DeletionStateMachine.canTransition(DeletionState.CONFLICT, DeletionState.RECONCILIATION_REQUIRED)) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    val now = clock()
+                    val targetState: DeletionState
+                    val resolutionCode: String
+                    val resolutionMessage: String
+                    val effectiveServerVersion: Int?
+                    when (outcome) {
+                        DeletionConflictOutcome.ITEM_EXISTS_ON_SERVER -> {
+                            val item = authoritativeItem
+                                ?: return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            if (item.accountId != existing.accountId ||
+                                item.vaultId != existing.vaultId ||
+                                item.itemId != existing.itemId
+                            ) {
+                                return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
+                            if (serverVersion != null && serverVersion != item.version) {
+                                return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
+                            val record = db.itemVersionRecordDao().find(
+                                existing.accountId, existing.vaultId, existing.itemId,
+                            )
+                            if (record != null && record.highestDeletedVersion > 0 &&
+                                item.version <= record.highestDeletedVersion
+                            ) {
+                                return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
+                            val localItem = db.vaultItemDao().find(
+                                existing.accountId, existing.vaultId, existing.itemId,
+                            )
+                            val decision = ItemVersionPolicy.decide(
+                                localVersion = localItem?.version,
+                                incomingVersion = item.version,
+                                sameContent = localItem != null &&
+                                    itemContentFingerprint(localItem) == itemContentFingerprint(item),
+                            )
+                            when (decision) {
+                                ItemVersionDecision.APPLY_INCOMING -> db.vaultItemDao().upsert(item)
+                                ItemVersionDecision.IDEMPOTENT -> Unit
+                                ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING,
+                                ItemVersionDecision.CONFLICT_EQUAL_VERSION,
+                                -> return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
+                            recordVersionState(
+                                accountId = existing.accountId,
+                                vaultId = existing.vaultId,
+                                itemId = existing.itemId,
+                                liveVersion = maxOf(item.version, localItem?.version ?: 0),
+                                deletedVersion = 0,
+                                epoch = confirmedEpoch,
+                                now = now,
+                            )
+                            targetState = DeletionState.REJECTED
+                            resolutionCode = "conflict_resolved_item_exists"
+                            resolutionMessage = "Authoritative server item version ${item.version} restored"
+                            effectiveServerVersion = item.version
+                        }
+                        DeletionConflictOutcome.DELETION_CONFIRMED_ON_SERVER -> {
+                            val version = serverVersion
+                            if (version == null || version <= 0 || authoritativeItem != null) {
+                                return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
+                            val localItem = db.vaultItemDao().find(
+                                existing.accountId, existing.vaultId, existing.itemId,
+                            )
+                            if (localItem != null && localItem.version > version) {
+                                return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
+                            db.vaultItemDao().deleteIfVersionAtMost(
+                                existing.accountId, existing.vaultId, existing.itemId, version,
+                            )
+                            recordVersionState(
+                                accountId = existing.accountId,
+                                vaultId = existing.vaultId,
+                                itemId = existing.itemId,
+                                liveVersion = localItem?.version ?: 0,
+                                deletedVersion = version,
+                                epoch = confirmedEpoch,
+                                now = now,
+                            )
+                            targetState = DeletionState.CONFIRMED
+                            resolutionCode = "conflict_resolved_deletion_confirmed"
+                            resolutionMessage = "Authoritative server confirmed deletion at version $version"
+                            effectiveServerVersion = version
+                        }
+                    }
+                    if (!DeletionStateMachine.canTransition(DeletionState.RECONCILIATION_REQUIRED, targetState)) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    db.deletionOperationDao().upsert(
+                        existing.copy(
+                            state = targetState.name,
+                            serverVersion = effectiveServerVersion ?: existing.serverVersion,
+                            reasonCode = resolutionCode,
+                            reasonMessage = resolutionMessage,
+                            updatedAt = now,
+                        ),
+                    )
+                    faults.beforeCommit("deletion_conflict_resolve")
+                    StateUpdateResult.UPDATED
+                }
+            }
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (exc: Exception) {
+            StateUpdateResult.PERSISTENCE_FAILED
+        }
+    }
+
     private fun deletionStateOrNull(op: DeletionOperationEntity): DeletionState? =
         runCatching { DeletionState.valueOf(op.state) }.getOrNull()
+
+    /** Merge and persist the persistent per-item live/deleted version record (D-28). */
+    private suspend fun recordVersionState(
+        accountId: String,
+        vaultId: String,
+        itemId: String,
+        liveVersion: Int,
+        deletedVersion: Int,
+        epoch: Int,
+        now: Long,
+    ) {
+        val dao = db.itemVersionRecordDao()
+        val existing = dao.find(accountId, vaultId, itemId)
+        val mergedLive = maxOf(existing?.highestLiveVersion ?: 0, liveVersion)
+        val mergedDeleted = maxOf(existing?.highestDeletedVersion ?: 0, deletedVersion)
+        val mergedEpoch = maxOf(existing?.lastConfirmedEpoch ?: 0, epoch)
+        if (existing == null ||
+            mergedLive != existing.highestLiveVersion ||
+            mergedDeleted != existing.highestDeletedVersion ||
+            mergedEpoch != existing.lastConfirmedEpoch
+        ) {
+            dao.upsert(
+                ItemVersionRecordEntity(
+                    accountId = accountId,
+                    vaultId = vaultId,
+                    itemId = itemId,
+                    highestLiveVersion = mergedLive,
+                    highestDeletedVersion = mergedDeleted,
+                    lastConfirmedEpoch = mergedEpoch,
+                    updatedAt = now,
+                ),
+            )
+        }
+    }
 
     /**
      * Load local items usable offline in one Room transaction. Only items affected
@@ -511,9 +787,16 @@ class VaultRepository(
                     val state = deletionStateOrNull(op)
                     state == null || state.requiresQuarantine
                 }.map { it.itemId }.toSet()
+                val deletedVersions = db.itemVersionRecordDao()
+                    .forScope(scope.accountId, scope.vaultId)
+                    .associate { it.itemId to it.highestDeletedVersion }
                 db.vaultItemDao()
                     .forScope(scope.accountId, scope.vaultId)
                     .filterNot { it.itemId in quarantined }
+                    .filterNot { entity ->
+                        val deleted = deletedVersions[entity.itemId] ?: 0
+                        deleted > 0 && entity.version <= deleted
+                    }
             }
         }
 
@@ -563,33 +846,72 @@ class VaultRepository(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    suspend fun upsertItem(item: VaultItemEntity): ItemUpsertResult = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            db.withTransaction {
-                val existing = db.vaultItemDao().find(item.accountId, item.vaultId, item.itemId)
-                if (existing == null) {
-                    db.vaultItemDao().upsert(item)
-                    faults.beforeCommit("vault_item_upsert")
-                    return@withTransaction ItemUpsertResult.APPLIED
-                }
-                val decision = ItemVersionPolicy.decide(
-                    localVersion = existing.version,
-                    incomingVersion = item.version,
-                    sameContent = itemContentFingerprint(existing) == itemContentFingerprint(item),
-                )
-                when (decision) {
-                    ItemVersionDecision.APPLY_INCOMING -> {
+    suspend fun upsertItem(item: VaultItemEntity, confirmedEpoch: Int = 0): ItemUpsertResult =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                db.withTransaction {
+                    val record = db.itemVersionRecordDao().find(
+                        item.accountId,
+                        item.vaultId,
+                        item.itemId,
+                    )
+                    // D-28: a persisted deletion version survives journal removal and
+                    // rejects any stale sync response at or below it.
+                    if (record != null && record.highestDeletedVersion > 0 &&
+                        item.version <= record.highestDeletedVersion
+                    ) {
+                        return@withTransaction ItemUpsertResult.REJECTED_DELETED
+                    }
+                    val existing = db.vaultItemDao().find(item.accountId, item.vaultId, item.itemId)
+                    val result = if (existing == null) {
                         db.vaultItemDao().upsert(item)
                         faults.beforeCommit("vault_item_upsert")
                         ItemUpsertResult.APPLIED
+                    } else {
+                        val decision = ItemVersionPolicy.decide(
+                            localVersion = existing.version,
+                            incomingVersion = item.version,
+                            sameContent = itemContentFingerprint(existing) == itemContentFingerprint(item),
+                        )
+                        when (decision) {
+                            ItemVersionDecision.APPLY_INCOMING -> {
+                                db.vaultItemDao().upsert(item)
+                                faults.beforeCommit("vault_item_upsert")
+                                ItemUpsertResult.APPLIED
+                            }
+                            ItemVersionDecision.IDEMPOTENT -> ItemUpsertResult.IDEMPOTENT
+                            ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING -> ItemUpsertResult.PRESERVED_LOCAL
+                            ItemVersionDecision.CONFLICT_EQUAL_VERSION -> ItemUpsertResult.CONFLICT
+                        }
                     }
-                    ItemVersionDecision.IDEMPOTENT -> ItemUpsertResult.IDEMPOTENT
-                    ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING -> ItemUpsertResult.PRESERVED_LOCAL
-                    ItemVersionDecision.CONFLICT_EQUAL_VERSION -> ItemUpsertResult.CONFLICT
+                    if (result == ItemUpsertResult.APPLIED || result == ItemUpsertResult.IDEMPOTENT) {
+                        val live = maxOf(
+                            record?.highestLiveVersion ?: 0,
+                            item.version,
+                            existing?.version ?: 0,
+                        )
+                        val epoch = maxOf(record?.lastConfirmedEpoch ?: 0, confirmedEpoch)
+                        if (record == null ||
+                            live != record.highestLiveVersion ||
+                            epoch != record.lastConfirmedEpoch
+                        ) {
+                            db.itemVersionRecordDao().upsert(
+                                ItemVersionRecordEntity(
+                                    accountId = item.accountId,
+                                    vaultId = item.vaultId,
+                                    itemId = item.itemId,
+                                    highestLiveVersion = live,
+                                    highestDeletedVersion = record?.highestDeletedVersion ?: 0,
+                                    lastConfirmedEpoch = epoch,
+                                    updatedAt = clock(),
+                                ),
+                            )
+                        }
+                    }
+                    result
                 }
             }
         }
-    }
 
     suspend fun createSigningOperation(operation: SigningOperationEntity): SigningCreateResult =
         withContext(Dispatchers.IO) {
@@ -776,6 +1098,21 @@ class VaultRepository(
                         // Delivery cannot progress until signing has completed with a result.
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                     }
+                    // D-30: asynchronous outcome callbacks must identify the exact
+                    // attempt they belong to; a delayed callback cannot be attached
+                    // to whatever attempt happens to be current.
+                    val outcomeCallback = target == DeliveryState.ACCEPTED ||
+                        target == DeliveryState.DELIVERY_UNKNOWN ||
+                        target == DeliveryState.FAILED
+                    if (outcomeCallback) {
+                        if (deliveryId.isNullOrBlank()) {
+                            return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        }
+                        val established = existing.deliveryId
+                        if (established != null && established != deliveryId) {
+                            return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        }
+                    }
                     // Established delivery identifiers are immutable for this attempt.
                     if (existing.deliveryId != null && deliveryId != null && existing.deliveryId != deliveryId) {
                         return@withTransaction StateUpdateResult.REJECTED_REGRESSION
@@ -862,6 +1199,11 @@ class VaultRepository(
                             return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                         }
                         if (existing.deliveryId == newDeliveryId) {
+                            return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                        }
+                        // D-30: a delivery ID used by any earlier attempt is immutable
+                        // history and cannot be reused for a new attempt.
+                        if (db.deliveryAttemptDao().find(operationId, newDeliveryId) != null) {
                             return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                         }
                         val now = clock()
@@ -976,7 +1318,10 @@ class VaultRepository(
             db.syncMetadataDao().find(scope.accountId, scope.vaultId, key)?.value
         }
 
-    /** True once the legacy cache has been imported and verified for this scope. */
+    /**
+     * True once a legacy snapshot has been verified at least once. This does
+     * NOT mean Room is authoritative (D-32); use [authorityState] for that.
+     */
     suspend fun migrationVerified(scope: OperationScope): Boolean =
         withContext(Dispatchers.IO) {
             db.syncMetadataDao()
@@ -984,24 +1329,91 @@ class VaultRepository(
                 ?.value == LegacyMigrationMetadata.CURRENT_VERSION
         }
 
+    suspend fun authorityState(scope: OperationScope): AuthorityStateResult =
+        withContext(Dispatchers.IO) { readAuthorityState(scope) }
+
+    private suspend fun readAuthorityState(scope: OperationScope): AuthorityStateResult {
+        val raw = db.syncMetadataDao()
+            .find(scope.accountId, scope.vaultId, LegacyMigrationMetadata.STORAGE_AUTHORITY_STATE)
+            ?.value
+            ?: return AuthorityStateResult.NotStarted
+        val state = runCatching { StorageAuthorityState.valueOf(raw) }.getOrNull()
+            ?: return AuthorityStateResult.Corrupt(raw)
+        return AuthorityStateResult.Known(state)
+    }
+
+    private suspend fun upsertMetadataRow(
+        scope: OperationScope,
+        key: String,
+        value: String,
+        now: Long,
+    ) {
+        db.syncMetadataDao().upsert(
+            SyncMetadataEntity(
+                accountId = scope.accountId,
+                vaultId = scope.vaultId,
+                metadataKey = key,
+                value = value,
+                updatedAt = now,
+            ),
+        )
+    }
+
     /**
-     * Import the legacy encrypted cache and its preference metadata into Room in
-     * one transaction.
+     * D-35: when the caller supplies the legacy source revision captured with
+     * the snapshot, abort before commit if the source changed meanwhile.
+     * Callers that pass null (direct repository tests) skip the process gate.
+     */
+    private inline fun checkSourceRevision(expected: Long?, onChanged: () -> Nothing) {
+        if (expected != null && LegacyVaultSource.currentRevision() != expected) onChanged()
+    }
+
+    /** Decrypt and compare every stored Room item with the expected snapshot. */
+    private suspend fun verifyStoredItems(
+        scope: OperationScope,
+        vaultKey: ByteArray,
+        expected: Map<String, VaultItem>,
+    ): String? {
+        val stored = db.vaultItemDao().forScope(scope.accountId, scope.vaultId)
+        if (stored.size != expected.size) {
+            return "Expected ${expected.size} items in the store but found ${stored.size}."
+        }
+        val seen = HashSet<String>(stored.size)
+        for (entity in stored) {
+            val expectedItem = expected[entity.itemId]
+                ?: return "Store contains unexpected item ${entity.itemId}."
+            if (!seen.add(entity.itemId)) {
+                return "Store contains duplicate item ${entity.itemId}."
+            }
+            val decoded = try {
+                VaultItemCodec.decode(entity, vaultKey)
+            } catch (exc: Exception) {
+                return "Stored item ${entity.itemId} could not be verified: ${exc.message}"
+            }
+            if (decoded != expectedItem) {
+                return "Stored item ${entity.itemId} does not match the expected content."
+            }
+        }
+        return null
+    }
+
+    /**
+     * FIRST PHASE — verify a legacy snapshot into Room without claiming
+     * authority. Legacy storage remains authoritative (D-32).
      *
-     * Guarantees:
-     * - the legacy store is never modified here;
-     * - all item rows, metadata rows and the verified marker commit together or
-     *   not at all (a kill/failure rolls the transaction back);
-     * - every stored item is decrypted and compared with the legacy input before
-     *   the verified marker is written;
-     * - re-running after a verified commit is a no-op and cannot overwrite newer
-     *   local data;
-     * - an unrecognised marker fails closed rather than re-importing.
+     * Re-running after a verified snapshot:
+     * - identical snapshot digest -> AlreadyVerified;
+     * - changed snapshot digest -> marks CUTOVER_PENDING without altering the
+     *   verified snapshot (the final merge is done by [cutoverLegacySnapshot]).
+     *
+     * All writes (items, version records, metadata and authority state) commit
+     * together or roll back completely.
      */
     suspend fun migrateLegacySnapshot(
         scope: OperationScope,
         vaultKey: ByteArray,
         snapshot: LegacyVaultSnapshot,
+        sourceRevision: Long? = null,
     ): MigrationResult {
         if (vaultKey.size != 32) {
             return MigrationResult.InvalidSnapshot("Vault key must be 32 bytes.")
@@ -1010,20 +1422,18 @@ class VaultRepository(
             try {
                 mutex.withLock {
                     db.withTransaction {
-                        val marker = db.syncMetadataDao().find(
-                            scope.accountId,
-                            scope.vaultId,
-                            LegacyMigrationMetadata.MIGRATION_VERIFIED,
-                        )
-                        if (marker != null) {
-                            if (marker.value == LegacyMigrationMetadata.CURRENT_VERSION) {
-                                return@withTransaction MigrationResult.AlreadyMigrated
-                            }
+                        val authority = readAuthorityState(scope)
+                        if (authority is AuthorityStateResult.Corrupt) {
                             throw MigrationAbort(
                                 MigrationResult.VerificationFailed(
-                                    "Unrecognised migration marker '${marker.value}'.",
+                                    "Unrecognised storage authority state '${authority.raw}'.",
                                 ),
                             )
+                        }
+                        val state = (authority as? AuthorityStateResult.Known)?.state
+                            ?: StorageAuthorityState.NOT_STARTED
+                        if (state.roomAuthoritative) {
+                            return@withTransaction MigrationResult.AlreadyAuthoritative
                         }
 
                         val distinct = LinkedHashMap<String, VaultItem>()
@@ -1043,7 +1453,49 @@ class VaultRepository(
                             }
                         }
 
+                        val digest = LegacySnapshotDigest.compute(snapshot)
                         val now = clock()
+                        if (state == StorageAuthorityState.SNAPSHOT_VERIFIED ||
+                            state == StorageAuthorityState.CUTOVER_PENDING
+                        ) {
+                            val storedDigest = db.syncMetadataDao()
+                                .find(scope.accountId, scope.vaultId, LegacyMigrationMetadata.MIGRATION_SNAPSHOT_DIGEST)
+                                ?.value
+                            if (state == StorageAuthorityState.SNAPSHOT_VERIFIED && storedDigest == digest) {
+                                return@withTransaction MigrationResult.AlreadyVerified
+                            }
+                            val pendingDigest = db.syncMetadataDao()
+                                .find(scope.accountId, scope.vaultId, LegacyMigrationMetadata.MIGRATION_PENDING_DIGEST)
+                                ?.value
+                            if (state == StorageAuthorityState.CUTOVER_PENDING && pendingDigest == digest) {
+                                return@withTransaction MigrationResult.CutoverPending(digest)
+                            }
+                            if (!StorageAuthorityStateMachine.canTransition(
+                                    state,
+                                    StorageAuthorityState.CUTOVER_PENDING,
+                                ) && state != StorageAuthorityState.CUTOVER_PENDING
+                            ) {
+                                throw MigrationAbort(
+                                    MigrationResult.VerificationFailed(
+                                        "Storage authority state $state cannot enter cutover.",
+                                    ),
+                                )
+                            }
+                            checkSourceRevision(sourceRevision) { throw MigrationAbort(MigrationResult.SourceChanged) }
+                            upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_PENDING_DIGEST, digest, now)
+                            upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_SOURCE_REVISION, (sourceRevision ?: 0L).toString(), now)
+                            upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_CUTOVER_DETECTED_AT, now.toString(), now)
+                            upsertMetadataRow(
+                                scope,
+                                LegacyMigrationMetadata.STORAGE_AUTHORITY_STATE,
+                                StorageAuthorityState.CUTOVER_PENDING.name,
+                                now,
+                            )
+                            faults.beforeCommit("legacy_cutover_pending")
+                            return@withTransaction MigrationResult.CutoverPending(digest)
+                        }
+
+                        // Initial import (NOT_STARTED or recovery from IMPORTING).
                         for (item in distinct.values) {
                             val (ciphertext, nonce) = VaultItemCodec.encrypt(item, vaultKey)
                             db.vaultItemDao().upsert(
@@ -1060,93 +1512,54 @@ class VaultRepository(
                                     updatedAt = now,
                                 ),
                             )
+                            recordVersionState(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                itemId = item.id,
+                                liveVersion = item.version,
+                                deletedVersion = 0,
+                                epoch = snapshot.metadata.vaultEpoch,
+                                now = now,
+                            )
                             faults.afterWriteBeforeCommit("legacy_migration_item")
                         }
-
-                        val stored = db.vaultItemDao().forScope(scope.accountId, scope.vaultId)
-                        if (stored.size != distinct.size) {
-                            throw MigrationAbort(
-                                MigrationResult.VerificationFailed(
-                                    "Expected ${distinct.size} migrated items but found ${stored.size}.",
-                                ),
+                        // Preserve legacy tombstones for items no longer in the cache (D-28).
+                        for ((itemId, recordedVersion) in snapshot.metadata.itemVersions) {
+                            if (distinct.containsKey(itemId) || recordedVersion <= 0) continue
+                            recordVersionState(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                itemId = itemId,
+                                liveVersion = snapshot.metadata.itemLiveVersions[itemId] ?: 0,
+                                deletedVersion = recordedVersion,
+                                epoch = snapshot.metadata.vaultEpoch,
+                                now = now,
                             )
                         }
-                        val seen = HashSet<String>(stored.size)
-                        for (entity in stored) {
-                            val expected = distinct[entity.itemId]
-                                ?: throw MigrationAbort(
-                                    MigrationResult.VerificationFailed(
-                                        "Migrated store contains unexpected item ${entity.itemId}.",
-                                    ),
-                                )
-                            if (!seen.add(entity.itemId)) {
-                                throw MigrationAbort(
-                                    MigrationResult.VerificationFailed(
-                                        "Migrated store contains duplicate item ${entity.itemId}.",
-                                    ),
-                                )
-                            }
-                            val decoded = try {
-                                VaultItemCodec.decode(entity, vaultKey)
-                            } catch (exc: Exception) {
-                                throw MigrationAbort(
-                                    MigrationResult.VerificationFailed(
-                                        "Migrated item ${entity.itemId} could not be verified: ${exc.message}",
-                                    ),
-                                )
-                            }
-                            if (decoded != expected) {
-                                throw MigrationAbort(
-                                    MigrationResult.VerificationFailed(
-                                        "Migrated item ${entity.itemId} does not match the legacy content.",
-                                    ),
-                                )
-                            }
+                        verifyStoredItems(scope, vaultKey, distinct)?.let { detail ->
+                            throw MigrationAbort(MigrationResult.VerificationFailed(detail))
                         }
 
-                        val metadata = LegacyMetadataCodec.encodeMetadata(snapshot.metadata).toSortedMap()
-                        for ((key, value) in metadata) {
-                            db.syncMetadataDao().upsert(
-                                SyncMetadataEntity(
-                                    accountId = scope.accountId,
-                                    vaultId = scope.vaultId,
-                                    metadataKey = key,
-                                    value = value,
-                                    updatedAt = now,
-                                ),
-                            )
+                        checkSourceRevision(sourceRevision) { throw MigrationAbort(MigrationResult.SourceChanged) }
+                        for ((key, value) in LegacyMetadataCodec.encodeMetadata(snapshot.metadata).toSortedMap()) {
+                            upsertMetadataRow(scope, key, value, now)
                         }
-                        db.syncMetadataDao().upsert(
-                            SyncMetadataEntity(
-                                accountId = scope.accountId,
-                                vaultId = scope.vaultId,
-                                metadataKey = LegacyMigrationMetadata.MIGRATION_VERSION,
-                                value = LegacyMigrationMetadata.CURRENT_VERSION,
-                                updatedAt = now,
-                            ),
-                        )
-                        db.syncMetadataDao().upsert(
-                            SyncMetadataEntity(
-                                accountId = scope.accountId,
-                                vaultId = scope.vaultId,
-                                metadataKey = LegacyMigrationMetadata.MIGRATION_ITEM_COUNT,
-                                value = stored.size.toString(),
-                                updatedAt = now,
-                            ),
-                        )
-                        // Marker is written last; everything above commits with it.
-                        db.syncMetadataDao().upsert(
-                            SyncMetadataEntity(
-                                accountId = scope.accountId,
-                                vaultId = scope.vaultId,
-                                metadataKey = LegacyMigrationMetadata.MIGRATION_VERIFIED,
-                                value = LegacyMigrationMetadata.CURRENT_VERSION,
-                                updatedAt = now,
-                            ),
-                        )
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_VERSION, LegacyMigrationMetadata.CURRENT_VERSION, now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_ITEM_COUNT, distinct.size.toString(), now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_SNAPSHOT_DIGEST, digest, now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_SOURCE_REVISION, (sourceRevision ?: 0L).toString(), now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_VERIFIED, LegacyMigrationMetadata.CURRENT_VERSION, now)
                         faults.afterWriteBeforeCommit("legacy_migration_metadata")
+                        checkSourceRevision(sourceRevision) { throw MigrationAbort(MigrationResult.SourceChanged) }
+                        // Snapshot verified, NOT authoritative (D-32).
+                        upsertMetadataRow(
+                            scope,
+                            LegacyMigrationMetadata.STORAGE_AUTHORITY_STATE,
+                            StorageAuthorityState.SNAPSHOT_VERIFIED.name,
+                            now,
+                        )
                         faults.beforeCommit("legacy_migration")
-                        MigrationResult.Completed(stored.size)
+                        MigrationResult.Completed(distinct.size)
                     }
                 }
             } catch (exc: CancellationException) {
@@ -1159,30 +1572,358 @@ class VaultRepository(
         }
     }
 
+    /**
+     * FINAL CUTOVER — merge the current legacy snapshot into Room in one
+     * transaction, verify every item and deletion tombstone, and only then
+     * commit ROOM_AUTHORITATIVE (D-32). Before this commits, legacy storage is
+     * the single authoritative store; a process kill rolls back to the prior
+     * legacy-authoritative state with the verified snapshot unchanged.
+     */
+    suspend fun cutoverLegacySnapshot(
+        scope: OperationScope,
+        vaultKey: ByteArray,
+        snapshot: LegacyVaultSnapshot,
+        sourceRevision: Long? = null,
+    ): CutoverResult {
+        if (vaultKey.size != 32) {
+            return CutoverResult.VerificationFailed("Vault key must be 32 bytes.")
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                mutex.withLock {
+                    db.withTransaction {
+                        val authority = readAuthorityState(scope)
+                        if (authority is AuthorityStateResult.Corrupt) {
+                            throw CutoverAbort(
+                                CutoverResult.VerificationFailed(
+                                    "Unrecognised storage authority state '${authority.raw}'.",
+                                ),
+                            )
+                        }
+                        val state = (authority as? AuthorityStateResult.Known)?.state
+                            ?: StorageAuthorityState.NOT_STARTED
+                        when (state) {
+                            StorageAuthorityState.ROOM_AUTHORITATIVE,
+                            StorageAuthorityState.LEGACY_RETIRED,
+                            -> {
+                                val digest = LegacySnapshotDigest.compute(snapshot)
+                                val stored = db.syncMetadataDao()
+                                    .find(scope.accountId, scope.vaultId, LegacyMigrationMetadata.MIGRATION_SNAPSHOT_DIGEST)
+                                    ?.value
+                                return@withTransaction if (stored == digest) {
+                                    CutoverResult.AlreadyAuthoritative
+                                } else {
+                                    CutoverResult.VerificationFailed(
+                                        "Room is already authoritative with a different snapshot.",
+                                    )
+                                }
+                            }
+                            StorageAuthorityState.NOT_STARTED,
+                            StorageAuthorityState.IMPORTING,
+                            -> return@withTransaction CutoverResult.NotReady(state)
+                            StorageAuthorityState.SNAPSHOT_VERIFIED,
+                            StorageAuthorityState.CUTOVER_PENDING,
+                            -> Unit
+                        }
+                        if (!StorageAuthorityStateMachine.canTransition(
+                                state,
+                                StorageAuthorityState.ROOM_AUTHORITATIVE,
+                            )
+                        ) {
+                            throw CutoverAbort(
+                                CutoverResult.VerificationFailed(
+                                    "Storage authority state $state cannot cut over to Room.",
+                                ),
+                            )
+                        }
+
+                        val distinct = LinkedHashMap<String, VaultItem>()
+                        for (item in snapshot.items) {
+                            if (item.id.isBlank()) {
+                                throw CutoverAbort(
+                                    CutoverResult.VerificationFailed("Legacy item id is blank."),
+                                )
+                            }
+                            val previous = distinct.put(item.id, item)
+                            if (previous != null && previous != item) {
+                                throw CutoverAbort(
+                                    CutoverResult.VerificationFailed(
+                                        "Duplicate legacy item id ${item.id} with conflicting content.",
+                                    ),
+                                )
+                            }
+                        }
+
+                        val digest = LegacySnapshotDigest.compute(snapshot)
+                        val now = clock()
+                        val existingItems = db.vaultItemDao()
+                            .forScope(scope.accountId, scope.vaultId)
+                            .associateBy { it.itemId }
+                        val existingVersions = db.itemVersionRecordDao()
+                            .forScope(scope.accountId, scope.vaultId)
+                            .associateBy { it.itemId }
+
+                        for (item in distinct.values) {
+                            val previousRecord = existingVersions[item.id]
+                            if (previousRecord != null &&
+                                previousRecord.highestDeletedVersion > 0 &&
+                                item.version <= previousRecord.highestDeletedVersion
+                            ) {
+                                throw CutoverAbort(
+                                    CutoverResult.VerificationFailed(
+                                        "Legacy item ${item.id} v${item.version} is at or below recorded deletion v${previousRecord.highestDeletedVersion}.",
+                                    ),
+                                )
+                            }
+                            val existing = existingItems[item.id]
+                            val (ciphertext, nonce) = VaultItemCodec.encrypt(item, vaultKey)
+                            val entity = VaultItemEntity(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                itemId = item.id,
+                                type = item.type,
+                                ciphertext = ciphertext,
+                                nonce = nonce,
+                                format = VaultItemCodec.LOCAL_FORMAT,
+                                version = item.version,
+                                folder = item.folder,
+                                updatedAt = now,
+                            )
+                            if (existing == null) {
+                                db.vaultItemDao().upsert(entity)
+                            } else {
+                                // Encryption nonces are random, so compare decrypted content,
+                                // not ciphertext fingerprints, when the version is equal.
+                                val sameContent = runCatching {
+                                    VaultItemCodec.decode(existing, vaultKey) == item
+                                }.getOrDefault(false)
+                                val decision = ItemVersionPolicy.decide(
+                                    localVersion = existing.version,
+                                    incomingVersion = item.version,
+                                    sameContent = sameContent,
+                                )
+                                when (decision) {
+                                    ItemVersionDecision.APPLY_INCOMING -> db.vaultItemDao().upsert(entity)
+                                    ItemVersionDecision.IDEMPOTENT -> Unit
+                                    ItemVersionDecision.PRESERVE_LOCAL_OLDER_INCOMING ->
+                                        throw CutoverAbort(
+                                            CutoverResult.VerificationFailed(
+                                                "Room item ${item.id} v${existing.version} is newer than legacy v${item.version}.",
+                                            ),
+                                        )
+                                    ItemVersionDecision.CONFLICT_EQUAL_VERSION ->
+                                        throw CutoverAbort(
+                                            CutoverResult.VerificationFailed(
+                                                "Room and legacy item ${item.id} conflict at version ${item.version}.",
+                                            ),
+                                        )
+                                }
+                            }
+                            recordVersionState(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                itemId = item.id,
+                                liveVersion = maxOf(item.version, existing?.version ?: 0),
+                                deletedVersion = 0,
+                                epoch = snapshot.metadata.vaultEpoch,
+                                now = now,
+                            )
+                            faults.afterWriteBeforeCommit("legacy_cutover_item")
+                        }
+
+                        var deletedCount = 0
+                        // Items present in Room but absent from the final legacy snapshot
+                        // were deleted while legacy storage was authoritative.
+                        for ((itemId, existing) in existingItems) {
+                            if (distinct.containsKey(itemId)) continue
+                            val record = existingVersions[itemId]
+                            val observed = maxOf(
+                                existing.version,
+                                snapshot.metadata.itemVersions[itemId] ?: 0,
+                                record?.highestLiveVersion ?: 0,
+                                record?.highestDeletedVersion ?: 0,
+                            )
+                            db.vaultItemDao().deleteIfVersionAtMost(
+                                scope.accountId,
+                                scope.vaultId,
+                                itemId,
+                                observed,
+                            )
+                            recordVersionState(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                itemId = itemId,
+                                liveVersion = existing.version,
+                                deletedVersion = observed,
+                                epoch = snapshot.metadata.vaultEpoch,
+                                now = now,
+                            )
+                            deletedCount++
+                        }
+                        // Persist legacy tombstones for items absent from both stores.
+                        for ((itemId, recordedVersion) in snapshot.metadata.itemVersions) {
+                            if (distinct.containsKey(itemId) ||
+                                existingItems.containsKey(itemId) ||
+                                recordedVersion <= 0
+                            ) continue
+                            recordVersionState(
+                                accountId = scope.accountId,
+                                vaultId = scope.vaultId,
+                                itemId = itemId,
+                                liveVersion = snapshot.metadata.itemLiveVersions[itemId] ?: 0,
+                                deletedVersion = recordedVersion,
+                                epoch = snapshot.metadata.vaultEpoch,
+                                now = now,
+                            )
+                        }
+
+                        verifyStoredItems(scope, vaultKey, distinct)?.let { detail ->
+                            throw CutoverAbort(CutoverResult.VerificationFailed(detail))
+                        }
+                        for (item in distinct.values) {
+                            val record = db.itemVersionRecordDao().find(
+                                scope.accountId,
+                                scope.vaultId,
+                                item.id,
+                            ) ?: throw CutoverAbort(
+                                CutoverResult.VerificationFailed("Missing version record for ${item.id}."),
+                            )
+                            if (record.highestLiveVersion < item.version ||
+                                record.highestDeletedVersion >= item.version
+                            ) {
+                                throw CutoverAbort(
+                                    CutoverResult.VerificationFailed(
+                                        "Version record for ${item.id} is inconsistent with the final snapshot.",
+                                    ),
+                                )
+                            }
+                        }
+
+                        for ((key, value) in LegacyMetadataCodec.encodeMetadata(snapshot.metadata).toSortedMap()) {
+                            upsertMetadataRow(scope, key, value, now)
+                        }
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_VERSION, LegacyMigrationMetadata.CURRENT_VERSION, now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_ITEM_COUNT, distinct.size.toString(), now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_SNAPSHOT_DIGEST, digest, now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_SOURCE_REVISION, (sourceRevision ?: 0L).toString(), now)
+                        upsertMetadataRow(scope, LegacyMigrationMetadata.MIGRATION_VERIFIED, LegacyMigrationMetadata.CURRENT_VERSION, now)
+                        db.syncMetadataDao().delete(
+                            scope.accountId,
+                            scope.vaultId,
+                            LegacyMigrationMetadata.MIGRATION_PENDING_DIGEST,
+                        )
+                        faults.afterWriteBeforeCommit("legacy_cutover_metadata")
+                        checkSourceRevision(sourceRevision) { throw CutoverAbort(CutoverResult.SourceChanged) }
+                        // Authority flips only here, last, inside the verified transaction.
+                        upsertMetadataRow(
+                            scope,
+                            LegacyMigrationMetadata.STORAGE_AUTHORITY_STATE,
+                            StorageAuthorityState.ROOM_AUTHORITATIVE.name,
+                            now,
+                        )
+                        faults.beforeCommit("legacy_cutover")
+                        CutoverResult.Completed(distinct.size, deletedCount)
+                    }
+                }
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (abort: CutoverAbort) {
+                abort.failure
+            } catch (exc: Exception) {
+                CutoverResult.PersistenceFailed(exc)
+            }
+        }
+    }
+
     /** Decrypt the locally eligible (non-quarantined) items for this vault scope. */
     suspend fun eligibleVaultItems(scope: OperationScope, vaultKey: ByteArray): List<VaultItem> =
         eligibleLocalItems(scope).map { entity -> VaultItemCodec.decode(entity, vaultKey) }
 
     /**
-     * Retire the old cache only after the migration marker is durable. Cleanup is
-     * separate and retryable: a cleanup failure never clears the marker and never
-     * affects the authoritative Room store.
+     * Retire the old cache ONLY when Room is ROOM_AUTHORITATIVE (D-32). Cleanup
+     * must return a checked persistence result and the caller must confirm the
+     * legacy store is actually absent afterwards (D-36). Only then is
+     * LEGACY_RETIRED recorded. A cleanup failure leaves ROOM_AUTHORITATIVE
+     * intact so the cleanup can be retried and never affects the Room store.
      */
     suspend fun retireLegacyCache(
         scope: OperationScope,
-        clearLegacy: () -> Unit,
+        isLegacyPresent: () -> Boolean,
+        clearLegacy: () -> Boolean,
     ): LegacyCleanupResult = withContext(Dispatchers.IO) {
-        val verified = try {
-            migrationVerified(scope)
+        val state = try {
+            when (val authority = authorityState(scope)) {
+                AuthorityStateResult.NotStarted -> return@withContext LegacyCleanupResult.NotAuthoritative(
+                    StorageAuthorityState.NOT_STARTED,
+                )
+                is AuthorityStateResult.Corrupt -> return@withContext LegacyCleanupResult.CleanupFailed(
+                    IllegalStateException("Unrecognised storage authority state '${authority.raw}'."),
+                )
+                is AuthorityStateResult.Known -> authority.state
+            }
         } catch (exc: CancellationException) {
             throw exc
         } catch (exc: Exception) {
             return@withContext LegacyCleanupResult.CleanupFailed(exc)
         }
-        if (!verified) return@withContext LegacyCleanupResult.NotVerified
+        if (state == StorageAuthorityState.LEGACY_RETIRED) return@withContext LegacyCleanupResult.Cleared
+        if (state != StorageAuthorityState.ROOM_AUTHORITATIVE) {
+            return@withContext LegacyCleanupResult.NotAuthoritative(state)
+        }
+
+        val cleared: Boolean
+        val stillPresent: Boolean
         try {
-            clearLegacy()
-            LegacyCleanupResult.Cleared
+            cleared = clearLegacy()
+            stillPresent = isLegacyPresent()
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (exc: Exception) {
+            return@withContext LegacyCleanupResult.CleanupFailed(exc)
+        }
+        if (!cleared || stillPresent) {
+            return@withContext LegacyCleanupResult.CleanupFailed(
+                IllegalStateException(
+                    "Legacy cache is still present after cleanup; retirement remains pending.",
+                ),
+            )
+        }
+
+        try {
+            mutex.withLock {
+                db.withTransaction {
+                    val current = readAuthorityState(scope)
+                    if (current is AuthorityStateResult.Known &&
+                        current.state == StorageAuthorityState.LEGACY_RETIRED
+                    ) {
+                        return@withTransaction LegacyCleanupResult.Cleared
+                    }
+                    if (current !is AuthorityStateResult.Known ||
+                        current.state != StorageAuthorityState.ROOM_AUTHORITATIVE
+                    ) {
+                        return@withTransaction LegacyCleanupResult.CleanupFailed(
+                            IllegalStateException("Storage authority changed during cleanup."),
+                        )
+                    }
+                    if (!StorageAuthorityStateMachine.canTransition(
+                            StorageAuthorityState.ROOM_AUTHORITATIVE,
+                            StorageAuthorityState.LEGACY_RETIRED,
+                        )
+                    ) {
+                        return@withTransaction LegacyCleanupResult.CleanupFailed(
+                            IllegalStateException("Cannot retire legacy storage from ROOM_AUTHORITATIVE."),
+                        )
+                    }
+                    upsertMetadataRow(
+                        scope,
+                        LegacyMigrationMetadata.STORAGE_AUTHORITY_STATE,
+                        StorageAuthorityState.LEGACY_RETIRED.name,
+                        clock(),
+                    )
+                    faults.beforeCommit("legacy_retired")
+                    LegacyCleanupResult.Cleared
+                }
+            }
         } catch (exc: CancellationException) {
             throw exc
         } catch (exc: Exception) {
