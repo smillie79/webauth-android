@@ -109,3 +109,21 @@ account `ian+qa-r7-20261219@white-rabbit.com.au`; deleted at the end.
 Verification at round 7: **140 JVM tests** and **90 Android instrumentation tests** pass with the
 default cutover-on build and with `-PwebauthRoomCutover=false`; `lintDebug` and debug/signed
 release/AAB builds pass; coverage 38.5% line / 29.0% branch (39.1% instruction, 43.4% method).
+
+## Round 8 verification (automated + real server, 2026-12-19)
+
+- **Android:** 102 instrumentation tests pass on API 34 emulator with the default cutover-on build and with
+  `-PwebauthRoomCutover=false`; 143 JVM unit tests pass. Added coverage: D-49 interrupted-edit migration callback
+  (versions 11/live 10 → v11 recoverable), D-50 corrupt authority, D-51 closed DB, D-45 sign-again history, D-46
+  persistence fault injection (signing and deletion), D-47 status reconciliation, D-48 evidence messages, D-52 legacy
+  signing-scope migration, D-53 held cutover main-looper responsiveness, D-26 revision-guarded publication, D-44 durable
+  cleanup queue/retry, schema v1→v3 migration, listing-sequence deletion reconciliation.
+- **Real server (CT106 `webauth-vault` + `webauth-docs`):** 38 checks pass via `/root/webauth_round8_real_tests.py`
+  (log `/root/webauth_round8_real_tests.log`): concurrent duplicate delete/sign, payload mismatch, cross-account reuse,
+  completed resubmission, server restart durability, expired operation typing, signing status direct and via vault proxy,
+  vault-proxy multipart signing idempotency, document revision list/download/verify, durable PROCESSING operation across
+  restart, mandatory operation ID for 1.13.3 and mandatory signing photo.
+- **Build/quality:** `lintDebug` passes; debug/release APK and release AAB builds pass; combined coverage 39.8% line /
+  29.4% branch / 39.7% instruction / 44.2% method.
+- The manual 14-step on-device trial was not repeated after round 8; round 8 changes are covered by the automated
+  instrumentation suite and real-server checks. Production remains HOLD.

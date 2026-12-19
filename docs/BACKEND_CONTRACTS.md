@@ -169,3 +169,33 @@ Every operation bound to authenticated account/vault; account change or vault ro
 5. Document revision in list/download/verify responses.
 6. Stable error codes/statuses and small error bodies.
 7. Contract tests for duplicate simultaneous requests, payload mismatch, server restart, completed resubmission, accepted-before-crash email, expired history, out-of-order states.
+
+## Implementation status (CT106, 2026-12-19)
+
+- **Files:** `/opt/webauth-vault/app.py`, `/opt/webauth-docs/mobile.py`, `/opt/webauth-docs/database.py`.
+  Backups: `/root/webauth-round8-backup-20261219/` on CT106. Services restarted and active.
+- **Operation records/idempotency:** `vault_operations` (deletes) and `mobile_operations` (signing) store operation ID,
+  account/owner, kind, independent server payload hash, client payload hash, state, HTTP status, stored response,
+  document/item IDs, error code/reason, timestamps. Clients `>= 1.13.3` must send `operation_id` + `payload_hash`
+  (sign/delete validation returns 422 `operation_id_required` / `operation_payload_hash_required` for missing IDs;
+  older clients remain compatible). Same operation ID + identical payload returns the stored result without a second
+  side effect; different payload returns `409 operation_payload_mismatch`; reuse from another account returns
+  `409 operation_scope_mismatch` (status query `403 operation_forbidden`). Signing reserves a `PROCESSING` row before
+  side effects; delete mutation and completion commit in one `BEGIN IMMEDIATE` transaction. Entries older than
+  `WEBAUTH_OPERATION_RETENTION_DAYS` (default 400) return `410 operation_expired` and are never reprocessed on retry.
+- **Status query:** `GET /v1/operations/{operation_id}` (signed device auth) returns vault delete operations or proxies
+  to docs `GET /api/mobile/operations/{operation_id}` for signing; returns typed `404 operation_not_found` and
+  `503 history_unavailable`. Signing status includes `signing_state`, `delivery_state`, `document_id`, `result`,
+  `http_status`, `error_code`, `reason`.
+- **Signing-photo enforcement:** `/api/mobile/documents/sign` independently rejects a missing/empty/unreadable photo
+  (422 `signing photo required`/400); a completed resubmission returns the original signed document without re-signing.
+- **Document revisions (D-26):** `documents.revision` defaults to 1 (existing rows migrated); `update_document_signature`
+  increments it; list/get/verify include `revision`; signed-download responses include `X-WebAuth-Document-Revision`.
+  The Android client requires that header and publishes completed downloads atomically under a revision/digest guard.
+- **Delivery:** the signing operation record stores the inline email outcome and `delivery_state`
+  (`ACCEPTED`/`FAILED`/`DELIVERY_UNKNOWN` where evidence is indeterminate). A separate transactional delivery-outbox
+  worker with provider-log reconciliation remains follow-up server work; no re-signing occurs on email failure.
+- **Verification:** 38 real-server checks pass (`/root/webauth_round8_real_tests.py`, log
+  `/root/webauth_round8_real_tests.log` on CT106) including concurrent duplicates, payload/scope mismatch, server
+  restart durability, expiry typing, signing status direct/via vault proxy, vault-proxy multipart signing and revision
+  list/download/verify.
