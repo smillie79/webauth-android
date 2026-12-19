@@ -339,10 +339,18 @@ class DocumentsActivity : AppCompatActivity() {
 
     private fun token(): String? = prefs.deviceToken
 
-    private fun refreshDocuments() {
+    /**
+     * Reload the document list. With [preserveStatus], the current status
+     * message (e.g. an unknown signing outcome warning) is left on screen:
+     * the list still updates, but neither progress, count nor a load error
+     * replaces the message the user needs to read.
+     */
+    private fun refreshDocuments(preserveStatus: Boolean = false) {
         val token = token() ?: return
-        statusView.setTextColor(Palette.MUTED)
-        statusView.text = "Loading documents…"
+        if (!preserveStatus) {
+            statusView.setTextColor(Palette.MUTED)
+            statusView.text = "Loading documents…"
+        }
         lifecycleScope.launch {
             try {
                 val list = withContext(Dispatchers.IO) { VaultApi.listDocuments(token) }
@@ -355,10 +363,14 @@ class DocumentsActivity : AppCompatActivity() {
                     else ->
                         "WebAuth Personal signature — bound to your account."
                 }
-                render(list.documents)
+                render(list.documents, updateStatus = !preserveStatus)
+            } catch (exc: CancellationException) {
+                throw exc
             } catch (exc: Exception) {
-                statusView.setTextColor(Palette.RED)
-                statusView.text = exc.message ?: "Could not load documents."
+                if (!preserveStatus) {
+                    statusView.setTextColor(Palette.RED)
+                    statusView.text = exc.message ?: "Could not load documents."
+                }
             }
         }
     }
@@ -378,15 +390,15 @@ class DocumentsActivity : AppCompatActivity() {
         }
     }
 
-    private fun render(docs: List<DocumentSummary>) {
+    private fun render(docs: List<DocumentSummary>, updateStatus: Boolean = true) {
         listHost.removeAllViews()
         if (docs.isEmpty()) {
-            statusView.setTextColor(Palette.MUTED)
-            statusView.text = "No documents yet. Upload one to sign it with your account signing certificate."
+            if (updateStatus) statusView.setTextColor(Palette.MUTED)
+            if (updateStatus) statusView.text = "No documents yet. Upload one to sign it with your account signing certificate."
             return
         }
-        statusView.setTextColor(Palette.MUTED)
-        statusView.text = "${docs.size} document${if (docs.size == 1) "" else "s"}"
+        if (updateStatus) statusView.setTextColor(Palette.MUTED)
+        if (updateStatus) statusView.text = "${docs.size} document${if (docs.size == 1) "" else "s"}"
         val context = this
         docs.forEach { doc ->
             val status = if (doc.identityTier == "verified_practitioner") {
@@ -1230,7 +1242,7 @@ class DocumentsActivity : AppCompatActivity() {
                         statusView.setTextColor(Palette.RED)
                         statusView.text = "The signing outcome is unknown (${outcome.message}). " +
                             "It will not be retried automatically. Check your documents before signing again."
-                        refreshDocuments()
+                        refreshDocuments(preserveStatus = true)
                     }
                     is VaultRepository.DurableSignResult.NotStarted -> {
                         statusView.setTextColor(Palette.RED)

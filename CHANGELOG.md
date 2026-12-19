@@ -8,6 +8,7 @@ Unreleased development branch (`release/1.13.3`). Google Play production and `we
 
 ### Implemented so far
 
+- **QA trial fixes (round 6)**: unlock screen never shown over a live session and unlock never strands `Deriving key…` (Q-1, `UnlockFlowPolicy`); offline with a live session keeps the vault open; unknown signing outcome warning survives the list refresh (Q-3); QA script step 9 corrected (passphrase unlock is online by design, Q-2).
 - **D-23 round 5c**: process-kill tests for legacy import and final cutover; real-socket interrupted-download tests (`VaultApi.receiveDocument` extracted, behaviour unchanged; the test's local HTTP responder uses raw `ServerSocket` because JDK `com.sun.net.httpserver` is unavailable on the Android unit-test compile classpath); on-device cutover trial script `docs/QA_ROOM_CUTOVER.md`; `-PwebauthRoomCutover=true` enables the cutover for a single debug install (default stays off).
 - **D-22 durable signing journal** in `DocumentsActivity`: digest-bound PREPARED record before upload, unknown outcomes never auto-resubmitted, duplicate-signing confirmation, delivery recorded separately.
 - **D-23 genuine process-death tests**: debug-only `:crashvictim` service killed with `Process.killProcess` mid-transaction (sync commit, deletion confirmation, signing completion).

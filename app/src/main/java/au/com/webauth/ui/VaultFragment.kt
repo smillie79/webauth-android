@@ -46,6 +46,7 @@ import au.com.webauth.VaultItem
 import au.com.webauth.VaultPrefs
 import au.com.webauth.VaultSession
 import au.com.webauth.VaultSyncPolicy
+import au.com.webauth.consistency.UnlockFlowPolicy
 import au.com.webauth.data.MigrationCheck
 import au.com.webauth.data.RoomBookkeeping
 import au.com.webauth.data.StorageMode
@@ -230,14 +231,41 @@ class VaultFragment : Fragment() {
                 if (account.exists && account.kdfConfig != null) {
                     accountConfig = account.kdfConfig
                     prefs.saveKdf(account.kdfConfig)
-                    showUnlock()
+                    // The view can be rebuilt while the vault is unlocked (navigating
+                    // back, or after key rotation on this device). Do not put the
+                    // unlock screen over a live session: that led to a stranded
+                    // "Deriving key…" when the unlock then saw a key already present.
+                    when (
+                        UnlockFlowPolicy.afterAccountLoad(
+                            sessionHasKey = VaultSession.vaultKey != null,
+                            sessionEpoch = VaultSession.vaultEpoch,
+                            accountEpoch = account.vaultEpoch,
+                        )
+                    ) {
+                        UnlockFlowPolicy.AfterAccountLoad.SHOW_UNLOCK -> showUnlock()
+                        UnlockFlowPolicy.AfterAccountLoad.SHOW_VAULT -> showVault()
+                        UnlockFlowPolicy.AfterAccountLoad.RELOCK_AND_UNLOCK -> {
+                            // Key changed elsewhere since this session unlocked.
+                            VaultSession.lock()
+                            showUnlock("The vault key changed. Unlock again.")
+                        }
+                    }
                 } else {
                     showCreate()
                 }
             } catch (exc: Exception) {
                 if (!isAdded) return@launch
                 val cached = prefs.kdfConfig()
-                if (cached != null) {
+                val offlineRoute = UnlockFlowPolicy.afterOfflineAccountLoad(
+                    sessionHasKey = VaultSession.vaultKey != null,
+                    hasCachedConfig = cached != null,
+                )
+                if (offlineRoute == UnlockFlowPolicy.AfterAccountLoad.SHOW_VAULT) {
+                    // Offline, but this process already holds the vault key: keep the
+                    // session and show the locally stored items.
+                    accountConfig = cached
+                    showVault()
+                } else if (offlineRoute == UnlockFlowPolicy.AfterAccountLoad.SHOW_UNLOCK) {
                     accountConfig = cached
                     showUnlock(exc.message ?: "Could not reach the vault. Check your connection.")
                 } else {
@@ -509,16 +537,47 @@ class VaultFragment : Fragment() {
                         attempt(passphrase, normalize = false)
                     }
                 }
-                if (!isAdded || VaultSession.generation != generation || VaultSession.vaultKey != null) {
-                    result.first.fill(0)
-                    result.second.fill(0)
-                    return@launch
+                fun restoreControls(message: String) {
+                    button?.isEnabled = true
+                    passField.isEnabled = true
+                    status?.setTextColor(Palette.RED)
+                    status?.text = message
+                }
+                // Every outcome leaves the screen usable (QA step 11: no stranded
+                // "Deriving key…" after a successful server unlock).
+                when (
+                    UnlockFlowPolicy.afterUnlockResult(
+                        screenAttached = isAdded,
+                        generationUnchanged = VaultSession.generation == generation,
+                        sessionHasKey = VaultSession.vaultKey != null,
+                        sessionEpoch = VaultSession.vaultEpoch,
+                        resultEpoch = result.third,
+                    )
+                ) {
+                    UnlockFlowPolicy.AfterUnlockResult.DISCARD_SILENTLY -> {
+                        result.first.fill(0)
+                        result.second.fill(0)
+                        return@launch
+                    }
+                    UnlockFlowPolicy.AfterUnlockResult.DISCARD_AND_RETRY -> {
+                        result.first.fill(0)
+                        result.second.fill(0)
+                        restoreControls("The vault changed while unlocking. Try again.")
+                        return@launch
+                    }
+                    UnlockFlowPolicy.AfterUnlockResult.USE_LIVE_SESSION -> {
+                        result.first.fill(0)
+                        result.second.fill(0)
+                        showVault()
+                        return@launch
+                    }
+                    UnlockFlowPolicy.AfterUnlockResult.REPLACE_STALE_SESSION -> VaultSession.lock()
+                    UnlockFlowPolicy.AfterUnlockResult.ADOPT -> Unit
                 }
                 if (!prefs.adoptVaultEpoch(result.third)) {
                     result.first.fill(0)
                     result.second.fill(0)
-                    status?.setTextColor(Palette.RED)
-                    status?.text = "The server reported an older vault epoch. Unlock refused."
+                    restoreControls("The server reported an older vault epoch. Unlock refused.")
                     return@launch
                 }
                 VaultSession.masterKey = result.first
@@ -528,6 +587,8 @@ class VaultFragment : Fragment() {
                 prefs.saveKdf(config)
                 showVault()
                 maybeOfferBiometrics(result.second) { maybeOfferRecoveryKit() }
+            } catch (exc: CancellationException) {
+                throw exc
             } catch (exc: Exception) {
                 if (!isAdded) return@launch
                 button?.isEnabled = true
@@ -1310,10 +1371,16 @@ class VaultFragment : Fragment() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     try {
                         val key = result.cryptoObject?.cipher?.doFinal(VaultCrypto.unb64(encrypted)) ?: return
-                        if (VaultSession.generation != generation || VaultSession.vaultKey != null) {
+                        if (VaultSession.generation == generation && VaultSession.vaultKey != null) {
+                            // Already unlocked in this process: use the live session.
+                            key.fill(0)
+                            showVault()
+                            return
+                        }
+                        if (VaultSession.generation != generation) {
                             key.fill(0)
                             status.setTextColor(Palette.RED)
-                            status.text = "Vault locked. Try again."
+                            status.text = "The vault changed while unlocking. Try again."
                             return
                         }
                         VaultSession.vaultKey = key
