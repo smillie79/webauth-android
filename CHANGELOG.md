@@ -19,7 +19,7 @@ Source version 1.13.2 (63) is prepared for the next Google Play release. Google 
 
 - `BoundedIo` stream helpers and 14 new JVM unit tests (53 total): bounded stream/file limits, deletion cache policy and push-token deduplication.
 - GitHub Actions workflow for unit tests and a debug build.
-- Architecture overview, threat-model summary and release-provenance documentation; Dependabot configuration.
+- Architecture overview, threat-model summary and release-provenance documentation.
 
 ## 1.13.1 (62) — initial public release (2026-12-19)
 

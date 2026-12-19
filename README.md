@@ -64,7 +64,7 @@ The server is the enforcement point for authentication, authorisation, rate limi
 - `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` and `.gitignore`
 - Public brand image and screenshots under `docs/`
 - [Architecture overview](docs/ARCHITECTURE.md), [threat model summary](docs/THREAT_MODEL.md) and [release provenance](docs/RELEASE_PROVENANCE.md)
-- GitHub Actions unit-test/debug-build workflow and Dependabot configuration
+- GitHub Actions unit-test/debug-build workflow (`.github/workflows/android-unit-tests.yml`)
 
 ## What it does not contain
 
