@@ -18,7 +18,7 @@ Source version 1.13.2 (63) is prepared for the next Google Play release. Google 
 ### Added
 
 - 65 JVM unit tests (including `VaultCacheWriteGateTest`, `MultipartBodyTest`, `DocumentFileStoreTest`) and 9 Android instrumentation tests (`VaultCacheInstrumentedTest`, `DocumentFileStoreInstrumentedTest`, `DocumentsActivityLifecycleTest`).
-- JaCoCo coverage reporting (`jacocoTestReport`) and `scripts/coverage-summary.py`. Measured baseline on the prepared tree: **11.8% combined line coverage / 10.5% branch coverage** (unit + emulator instrumentation). Coverage is low and is reported as a baseline, not a quality claim.
+- JaCoCo coverage reporting (`jacocoTestReport`) and `scripts/coverage-summary.py`. Measured baseline on the prepared tree: **12.2% combined line coverage / 11.3% branch coverage** (unit + emulator instrumentation). Coverage is low and is reported as a baseline, not a quality claim.
 - `lintDebug` now passes (remaining issues are warnings); Android CI runs unit tests + lint + coverage and a separate API 34 emulator instrumentation job.
 - Architecture overview, threat-model summary, testing notes and release-provenance documentation.
 

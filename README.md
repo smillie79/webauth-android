@@ -46,7 +46,7 @@ This repository is the public source for the White Rabbit WebAuth Android client
 - Unreadable local vault cache entries now raise `VaultCacheException` and are surfaced in the UI instead of looking like an empty vault.
 - Pending signing uploads, biometric/selfie stage and QR scan state survive activity recreation; the device token is not written to saved activity state; staged temp files are scoped and cleaned up.
 - Push token registration is deduplicated and tracks successful registration per device.
-- 65 JVM unit tests and 9 Android instrumentation tests pass. Measured combined coverage is **11.8% line** — a low baseline, not a quality claim; see [docs/TESTING.md](docs/TESTING.md) for what is covered and the known gaps.
+- 65 JVM unit tests and 9 Android instrumentation tests pass. Measured combined coverage is **12.2% line** — a low baseline, not a quality claim; see [docs/TESTING.md](docs/TESTING.md) for what is covered and the known gaps.
 - `DocumentsActivity` file handling was extracted into `DocumentFileStore`; the activity remains large and further refactoring is still required.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full list and [docs/TESTING.md](docs/TESTING.md) for the testing limits.

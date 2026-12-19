@@ -106,6 +106,7 @@ tasks.withType(Test).configureEach {
 
 tasks.register('jacocoTestReport', JacocoReport) {
     dependsOn 'testDebugUnitTest'
+    mustRunAfter 'connectedDebugAndroidTest'
     reports {
         xml.required = true
         html.required = true
@@ -115,9 +116,7 @@ tasks.register('jacocoTestReport', JacocoReport) {
         exclude '**/R.class', '**/R$*.class', '**/BuildConfig.*', '**/Manifest*.*', '**/*Test*.*'
     })
     sourceDirectories.setFrom(files('src/main/java'))
-    executionData.setFrom(fileTree("$buildDir") {
-        include 'jacoco/testDebugUnitTest.exec'
-        include 'outputs/unit_test_code_coverage/**/*.exec'
-        include 'outputs/code_coverage/debugAndroidTest/connected/**/coverage.ec'
-    })
+    executionData.setFrom(fileTree("$buildDir/jacoco") { include '*.exec' })
+    executionData.from(fileTree("$buildDir/outputs/unit_test_code_coverage") { include '**/*.exec' })
+    executionData.from(fileTree("$buildDir/outputs/code_coverage") { include '**/*.ec' })
 }

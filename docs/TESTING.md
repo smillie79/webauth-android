@@ -18,7 +18,7 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 - **65 JVM unit tests** pass.
 - **9 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **Measured combined coverage:** 11.8% line, 10.5% branch, 12.8% instruction, 17.4% method (JaCoCo, unit + instrumentation). This is low and is published so it can be tracked rather than hidden; no coverage threshold is enforced yet.
+- **Measured combined coverage:** 12.2% line, 11.3% branch, 13.2% instruction, 17.7% method (JaCoCo, unit + instrumentation). This is low and is published so it can be tracked rather than hidden; no coverage threshold is enforced yet.
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
 
