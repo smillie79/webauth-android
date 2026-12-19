@@ -1322,6 +1322,10 @@ class VaultRepository(
     suspend fun forgetScope(scope: OperationScope) = withContext(Dispatchers.IO) {
         mutex.withLock {
             db.withTransaction {
+                // Delivery attempts reference signing operations; clear them first.
+                db.deliveryAttemptDao().clearScope(scope.accountId, scope.vaultId)
+                db.signingOperationDao().clearScope(scope.accountId, scope.vaultId)
+                db.documentPublicationDao().clearScope(scope.accountId, scope.vaultId)
                 db.vaultItemDao().clearScope(scope.accountId, scope.vaultId)
                 db.itemVersionRecordDao().clearScope(scope.accountId, scope.vaultId)
                 db.deletionOperationDao().clearScope(scope.accountId, scope.vaultId)
@@ -1335,6 +1339,10 @@ class VaultRepository(
         require(accountId.isNotBlank()) { "accountId must not be blank" }
         mutex.withLock {
             db.withTransaction {
+                // Delivery attempts reference signing operations; clear them first.
+                db.deliveryAttemptDao().clearAccount(accountId)
+                db.signingOperationDao().clearAccount(accountId)
+                db.documentPublicationDao().clearAccount(accountId)
                 db.vaultItemDao().clearAccount(accountId)
                 db.itemVersionRecordDao().clearAccount(accountId)
                 db.deletionOperationDao().clearAccount(accountId)

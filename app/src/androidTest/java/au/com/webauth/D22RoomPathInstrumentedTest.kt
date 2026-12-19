@@ -4,7 +4,10 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import au.com.webauth.data.DeliveryAttemptEntity
+import au.com.webauth.data.DocumentPublicationEntity
 import au.com.webauth.data.LegacyMigrationMetadata
+import au.com.webauth.data.SigningOperationEntity
 import au.com.webauth.data.SyncMetadataEntity
 import au.com.webauth.data.VaultRepository
 import au.com.webauth.data.VaultScopeIdentity
@@ -212,17 +215,67 @@ class D22RoomPathInstrumentedTest {
         assertTrue(runCatching { repo.loadBookkeeping(scope) }.exceptionOrNull() is IllegalStateException)
     }
 
+    private suspend fun seedDocumentRecords(opId: String) {
+        val now = System.currentTimeMillis()
+        db.signingOperationDao().upsert(
+            SigningOperationEntity(
+                operationId = opId,
+                accountId = scope.accountId,
+                vaultId = scope.vaultId,
+                payloadHash = "payload-$opId",
+                documentDigest = "doc-digest",
+                photoDigest = "photo-digest",
+                encryptedMetadata = "",
+                signingState = "PREPARED",
+                deliveryState = "NOT_REQUESTED",
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
+        db.deliveryAttemptDao().upsert(
+            DeliveryAttemptEntity(
+                operationId = opId,
+                deliveryId = "local-$opId",
+                attemptNumber = 1,
+                state = "ACCEPTED",
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
+        db.documentPublicationDao().upsert(
+            DocumentPublicationEntity(
+                accountId = scope.accountId,
+                vaultId = scope.vaultId,
+                documentId = "doc-$opId",
+                revision = 1,
+                contentDigest = "digest-$opId",
+                localPath = "/tmp/doc-$opId.pdf",
+                updatedAt = now,
+            ),
+        )
+    }
+
+    private suspend fun assertDocumentRecordsGone(opId: String) {
+        assertTrue(db.signingOperationDao().forScope(scope.accountId, scope.vaultId).isEmpty())
+        assertTrue(db.deliveryAttemptDao().forOperation(opId).isEmpty())
+        assertTrue(db.documentPublicationDao().forScope(scope.accountId, scope.vaultId).isEmpty())
+    }
+
     @Test
     fun forgettingScopeOrAccountRemovesLocalVaultData() = runBlocking {
         commit(listOf(item("a", 1)))
+        seedDocumentRecords("op-scope")
         repo.forgetScope(scope)
         assertTrue(db.vaultItemDao().forScope(scope.accountId, scope.vaultId).isEmpty())
         assertNull(db.itemVersionRecordDao().find(scope.accountId, scope.vaultId, "a"))
         assertNull(repo.metadata(scope, LegacyMigrationMetadata.STORAGE_AUTHORITY_STATE))
+        assertDocumentRecordsGone("op-scope")
 
         assertTrue(repo.initializeRoomNativeScope(scope))
         commit(listOf(item("b", 1)))
+        seedDocumentRecords("op-account")
         repo.forgetAccount(scope.accountId)
         assertTrue(db.vaultItemDao().forScope(scope.accountId, scope.vaultId).isEmpty())
+        assertDocumentRecordsGone("op-account")
     }
 }

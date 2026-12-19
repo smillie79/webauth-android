@@ -59,6 +59,12 @@ interface SigningOperationDao {
 
     @Upsert
     suspend fun upsert(operation: SigningOperationEntity)
+
+    @Query("DELETE FROM signing_operations WHERE account_id = :accountId AND vault_id = :vaultId")
+    suspend fun clearScope(accountId: String, vaultId: String)
+
+    @Query("DELETE FROM signing_operations WHERE account_id = :accountId")
+    suspend fun clearAccount(accountId: String)
 }
 
 @Dao
@@ -71,6 +77,12 @@ interface DocumentPublicationDao {
 
     @Upsert
     suspend fun upsert(publication: DocumentPublicationEntity)
+
+    @Query("DELETE FROM document_publications WHERE account_id = :accountId AND vault_id = :vaultId")
+    suspend fun clearScope(accountId: String, vaultId: String)
+
+    @Query("DELETE FROM document_publications WHERE account_id = :accountId")
+    suspend fun clearAccount(accountId: String)
 }
 
 @Dao
@@ -105,6 +117,12 @@ interface DeliveryAttemptDao {
 
     @Upsert
     suspend fun upsert(attempt: DeliveryAttemptEntity)
+
+    @Query("DELETE FROM delivery_attempts WHERE operation_id IN (SELECT operation_id FROM signing_operations WHERE account_id = :accountId AND vault_id = :vaultId)")
+    suspend fun clearScope(accountId: String, vaultId: String)
+
+    @Query("DELETE FROM delivery_attempts WHERE operation_id IN (SELECT operation_id FROM signing_operations WHERE account_id = :accountId)")
+    suspend fun clearAccount(accountId: String)
 }
 
 @Dao
