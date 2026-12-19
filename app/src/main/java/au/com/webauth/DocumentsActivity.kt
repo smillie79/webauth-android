@@ -1,0 +1,1424 @@
+package au.com.webauth
+
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.text.InputFilter
+import android.text.InputType
+import android.util.Patterns
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import au.com.webauth.ui.Palette
+import au.com.webauth.ui.card
+import au.com.webauth.ui.contentColumn
+import au.com.webauth.ui.copySensitive
+import au.com.webauth.ui.dp
+import au.com.webauth.ui.outlineButton
+import au.com.webauth.ui.primaryButton
+import au.com.webauth.ui.screenHeader
+import au.com.webauth.ui.screenRoot
+import au.com.webauth.ui.secureScreen
+import au.com.webauth.ui.shortDate
+import au.com.webauth.ui.text
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+class DocumentsActivity : AppCompatActivity() {
+    private lateinit var prefs: VaultPrefs
+    private lateinit var scrollView: ScrollView
+    private lateinit var documentsPanel: LinearLayout
+    private lateinit var sharingPanel: LinearLayout
+    private lateinit var docsTab: TextView
+    private lateinit var sharingTab: TextView
+    private lateinit var listHost: LinearLayout
+    private lateinit var statusView: TextView
+    private lateinit var tierView: TextView
+    private lateinit var shareListHost: LinearLayout
+    private lateinit var shareStatusView: TextView
+    private var busy = false
+    private var currentTab = TAB_DOCUMENTS
+    private var documents: List<DocumentSummary> = emptyList()
+    private var accountIdentity: DocumentIdentity? = null
+    private var pendingUpload: PendingUpload? = null
+    private var pendingCameraAction: (() -> Unit)? = null
+    private var pendingScanMode = SCAN_DOCUMENT
+    private var lastDocumentId: String? = null
+
+    private data class PendingUpload(
+        val bytes: ByteArray,
+        val name: String,
+        val mime: String,
+        val token: String,
+    )
+
+    private val openDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) prepareUpload(uri)
+    }
+    private val openPhoto = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) comparePhoto(uri)
+    }
+    private val scanQr = registerForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (!contents.isNullOrBlank()) {
+            if (pendingScanMode == SCAN_SHARE) handleScannedQr(contents) else verifyScannedDocument(contents)
+        }
+    }
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            pendingCameraAction?.invoke()
+        } else {
+            toast("Camera permission is needed for this action.")
+        }
+        pendingCameraAction = null
+    }
+    private val selfieCapture = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val pending = pendingUpload
+        pendingUpload = null
+        val path = result.data?.getStringExtra(SelfieCaptureActivity.EXTRA_PATH)
+        if (result.resultCode != RESULT_OK || pending == null || path.isNullOrBlank()) {
+            toast("Signing photo was not captured.")
+            return@registerForActivityResult
+        }
+        try {
+            val file = File(path)
+            val selfie = file.readBytes()
+            file.delete()
+            uploadAndSign(pending.bytes, pending.name, pending.mime, pending.token, selfie)
+        } catch (exc: Exception) {
+            toast(exc.message ?: "Could not read the signing photo.")
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        secureScreen()
+        prefs = VaultPrefs(this)
+        cleanStaleSelfies()
+        cleanStaleDocuments()
+        if (VaultSession.vaultKey == null) {
+            toast("Unlock the vault first.")
+            finish()
+            return
+        }
+        val context = this
+        val root = context.screenRoot()
+        scrollView = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
+        val column = context.contentColumn()
+        scrollView.addView(column)
+        root.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        column.addView(context.screenHeader("Documents") { finish() })
+        column.addView(buildTabBar())
+        documentsPanel = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        sharingPanel = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(documentsPanel)
+        column.addView(sharingPanel)
+        buildDocumentsPanel(context)
+        buildSharingPanel(context)
+        setContentView(root)
+        val initial = if (intent.getStringExtra(EXTRA_TAB) == TAB_SHARING) TAB_SHARING else TAB_DOCUMENTS
+        selectTab(initial, load = false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!::prefs.isInitialized || VaultSession.vaultKey == null) return
+        if (currentTab == TAB_SHARING) refreshShares() else refreshDocuments()
+    }
+
+    private fun buildTabBar(): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(8)
+            }
+        }
+        docsTab = tabView("Documents") { selectTab(TAB_DOCUMENTS) }
+        sharingTab = tabView("Sharing") { selectTab(TAB_SHARING) }
+        row.addView(docsTab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(6)
+        })
+        row.addView(sharingTab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(6)
+        })
+        return row
+    }
+
+    private fun tabView(label: String, onClick: () -> Unit): TextView =
+        text(label, 15f, Palette.SLATE, bold = true, gravity = Gravity.CENTER).apply {
+            setPadding(dp(10), dp(12), dp(10), dp(12))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
+    private fun selectTab(tab: String, load: Boolean = true) {
+        currentTab = if (tab == TAB_SHARING) TAB_SHARING else TAB_DOCUMENTS
+        val sharing = currentTab == TAB_SHARING
+        documentsPanel.visibility = if (sharing) View.GONE else View.VISIBLE
+        sharingPanel.visibility = if (sharing) View.VISIBLE else View.GONE
+        docsTab.setTextColor(if (sharing) Palette.SLATE else Palette.GOLD)
+        sharingTab.setTextColor(if (sharing) Palette.GOLD else Palette.SLATE)
+        docsTab.background = if (sharing) null else ContextCompat.getDrawable(this, R.drawable.bg_pill_gold)
+        sharingTab.background = if (sharing) ContextCompat.getDrawable(this, R.drawable.bg_pill_gold) else null
+        scrollView.post { scrollView.scrollTo(0, 0) }
+        if (load) {
+            if (sharing) refreshShares() else refreshDocuments()
+        }
+    }
+
+    private fun buildDocumentsPanel(context: DocumentsActivity) {
+        tierView = context.text(
+            "Signing tier is determined from your account and the IJS registry.",
+            12f, Palette.GOLD,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(4) }
+        }
+        documentsPanel.addView(tierView)
+        documentsPanel.addView(context.primaryButton("Upload and sign", R.drawable.ic_add) {
+            openDocument.launch(arrayOf("application/pdf", "image/*"))
+        })
+        documentsPanel.addView(context.outlineButton("Verify a document QR", R.drawable.ic_qr_code) {
+            withCamera { launchScanner("Scan the WebAuth document QR", SCAN_DOCUMENT) }
+        })
+        statusView = context.text("", 12f, Palette.MUTED, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14); bottomMargin = context.dp(8) }
+        }
+        documentsPanel.addView(statusView)
+        listHost = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        documentsPanel.addView(listHost)
+    }
+
+    private fun buildSharingPanel(context: DocumentsActivity) {
+        sharingPanel.addView(context.text(
+            "Shares you create are registered here: the type, who scanned or claimed the QR, and each time the file was downloaded.",
+            13f, Palette.SLATE,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(4); bottomMargin = context.dp(6) }
+        })
+        sharingPanel.addView(context.primaryButton("Create QR share", R.drawable.ic_share) {
+            chooseDocumentForShare()
+        })
+        sharingPanel.addView(context.outlineButton("Scan share QR", R.drawable.ic_qr_code) {
+            withCamera { launchScanner("Scan the WebAuth share QR", SCAN_SHARE) }
+        })
+        shareStatusView = context.text("", 12f, Palette.MUTED, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14); bottomMargin = context.dp(8) }
+        }
+        sharingPanel.addView(shareStatusView)
+        shareListHost = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        sharingPanel.addView(shareListHost)
+        sharingPanel.addView(context.text(
+            "Privileged legal shares bind to the first signed-in WebAuth account that claims them. Anonymous shares are access-logged without recording the recipient.",
+            12f, Palette.MUTED,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(16) }
+        })
+    }
+
+    private fun token(): String? = prefs.deviceToken
+
+    private fun refreshDocuments() {
+        val token = token() ?: return
+        statusView.setTextColor(Palette.MUTED)
+        statusView.text = "Loading documents…"
+        lifecycleScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { VaultApi.listDocuments(token) }
+                accountIdentity = list.identity
+                documents = list.documents
+                tierView.text = when {
+                    list.identity?.verified == true ->
+                        "IJS-verified practitioner: ${list.identity.name.ifBlank { prefs.email.orEmpty() }}" +
+                            list.identity.firm.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
+                    else ->
+                        "WebAuth Personal signature — bound to your account."
+                }
+                render(list.documents)
+            } catch (exc: Exception) {
+                statusView.setTextColor(Palette.RED)
+                statusView.text = exc.message ?: "Could not load documents."
+            }
+        }
+    }
+
+    private fun refreshShares() {
+        val token = token() ?: return
+        shareStatusView.setTextColor(Palette.MUTED)
+        shareStatusView.text = "Loading shares…"
+        lifecycleScope.launch {
+            try {
+                val shares = withContext(Dispatchers.IO) { VaultApi.listShares(token) }
+                renderShares(shares)
+            } catch (exc: Exception) {
+                shareStatusView.setTextColor(Palette.RED)
+                shareStatusView.text = exc.message ?: "Could not load shares."
+            }
+        }
+    }
+
+    private fun render(docs: List<DocumentSummary>) {
+        listHost.removeAllViews()
+        if (docs.isEmpty()) {
+            statusView.setTextColor(Palette.MUTED)
+            statusView.text = "No documents yet. Upload one to sign it with your account signing certificate."
+            return
+        }
+        statusView.setTextColor(Palette.MUTED)
+        statusView.text = "${docs.size} document${if (docs.size == 1) "" else "s"}"
+        val context = this
+        docs.forEach { doc ->
+            val status = if (doc.identityTier == "verified_practitioner") {
+                "IJS-verified practitioner signature"
+            } else {
+                "WebAuth Personal signature"
+            }
+            val delivery = when {
+                doc.deliveryStatus.startsWith("emailed") -> " · emailed"
+                doc.deliveryStatus == "email_failed" -> " · email failed"
+                else -> ""
+            } + if (doc.selfieCaptured) " · photo" else ""
+            listHost.addView(context.card(R.drawable.ic_document, doc.title, "$status$delivery") {
+                showDocument(doc)
+            })
+        }
+    }
+
+    private fun renderShares(shares: List<DocumentShare>) {
+        shareListHost.removeAllViews()
+        if (shares.isEmpty()) {
+            shareStatusView.setTextColor(Palette.MUTED)
+            shareStatusView.text = "No shares yet. Create a QR share for a signed PDF, or scan someone else's share QR."
+            return
+        }
+        val legal = shares.filter { it.register == "legal" }
+        val anonymous = shares.filter { it.register == "anonymous" }
+        val email = shares.filter { it.register == "email" }
+        shareStatusView.setTextColor(Palette.MUTED)
+        shareStatusView.text = buildString {
+            append("${legal.size} legal · ${anonymous.size} anonymous")
+            if (email.isNotEmpty()) {
+                append(" · ${email.size} email link${if (email.size == 1) "" else "s"}")
+            }
+        }
+        renderShareSection(
+            "LEGAL SHARE REGISTER",
+            "Privileged legal shares with the sender's description, recorded recipient, time and downloads.",
+            legal,
+            if (legal.isEmpty()) "No legal shares yet." else "",
+        )
+        renderShareSection(
+            "ANONYMOUS SHARE REGISTER",
+            "Kept separate from the legal register. Anonymous shares do not record a recipient identity or legal description.",
+            anonymous,
+            if (anonymous.isEmpty()) "No anonymous shares yet." else "",
+        )
+        if (email.isNotEmpty()) {
+            renderShareSection(
+                "EMAIL LINK REGISTER",
+                "Secure links sent by email with a one-time code.",
+                email,
+                "",
+            )
+        }
+    }
+
+    private fun renderShareSection(
+        heading: String,
+        explanation: String,
+        shares: List<DocumentShare>,
+        emptyText: String,
+    ) {
+        val context = this
+        shareListHost.addView(context.text(heading, 11f, Palette.GOLD, bold = true).apply {
+            letterSpacing = 0.08f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(18); bottomMargin = dp(4) }
+        })
+        shareListHost.addView(context.text(explanation, 12f, Palette.MUTED).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        })
+        if (shares.isEmpty()) {
+            shareListHost.addView(context.text(emptyText, 12f, Palette.MUTED).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+            })
+            return
+        }
+        shares.forEach { share ->
+            val who = when (share.shareType) {
+                "privileged" -> if (share.claimedBy.isNotBlank()) {
+                    "claimed by ${share.claimedBy}"
+                } else {
+                    "waiting for recipient scan"
+                }
+                "anonymous" -> "anonymous access"
+                else -> share.recipientEmail.ifBlank { "email link" }
+            }
+            val subtitle = buildString {
+                appendLine("${share.shareLabel} · $who")
+                if (share.register == "legal" && share.senderNote.isNotBlank()) {
+                    val shortNote = if (share.senderNote.length > 140) {
+                        share.senderNote.take(140) + "…"
+                    } else {
+                        share.senderNote
+                    }
+                    appendLine("Description: $shortNote")
+                }
+                append("${shareStateLabel(share)} · ${share.downloadCount}/${share.maxDownloads} downloads · ${shortDate(share.createdAt)}")
+            }
+            shareListHost.addView(context.card(
+                if (share.register == "anonymous") R.drawable.ic_qr_code else R.drawable.ic_share,
+                share.documentTitle.ifBlank { "Document" },
+                subtitle,
+            ) {
+                showShareRegister(share)
+            })
+        }
+    }
+
+    private fun shareStateLabel(share: DocumentShare): String = when (share.state) {
+        "active" -> "Active"
+        "revoked" -> "Revoked"
+        "expired" -> "Expired"
+        "limit_reached" -> "Download limit reached"
+        "unavailable" -> "File unavailable"
+        else -> share.state.ifBlank { "Unavailable" }
+    }
+
+    private fun showShareRegister(share: DocumentShare) {
+        val token = token() ?: return
+        lifecycleScope.launch {
+            try {
+                val events = withContext(Dispatchers.IO) { VaultApi.shareEvents(token, share.id) }
+                val builder = AlertDialog.Builder(this@DocumentsActivity)
+                    .setTitle(share.registerLabel)
+                    .setMessage(buildShareRegisterText(share, events))
+                    .setPositiveButton("Close", null)
+                if (share.state == "active") {
+                    builder.setNeutralButton("Revoke") { _, _ -> confirmRevokeShare(share) }
+                }
+                builder.show()
+            } catch (exc: Exception) {
+                shareStatusView.setTextColor(Palette.RED)
+                shareStatusView.text = exc.message ?: "Could not load the share register."
+                toast(exc.message ?: "Could not load the share register.")
+            }
+        }
+    }
+
+    private fun buildShareRegisterText(share: DocumentShare, events: JSONArray): String {
+        val lines = mutableListOf<String>()
+        lines += share.documentTitle.ifBlank { "Document" }
+        lines += ""
+        lines += "Register: ${share.registerLabel}"
+        lines += "Type: ${share.shareLabel}"
+        lines += "Shared by: ${share.ownerEmail.ifBlank { prefs.email.orEmpty() }}"
+        lines += "Created: ${shortDate(share.createdAt)}"
+        lines += "Expires: ${shortDate(share.expiresAt)}"
+        lines += "Status: ${shareStateLabel(share)}"
+        when (share.shareType) {
+            "privileged" -> if (share.claimedBy.isNotBlank()) {
+                val claim = buildString {
+                    append("Recipient: ${share.claimedBy}")
+                    if (share.claimedAt != null) append(" — claimed ${shortDate(share.claimedAt)}")
+                    if (share.claimedDevice.isNotBlank()) append(" (${share.claimedDevice})")
+                }
+                lines += claim
+            } else {
+                lines += "Recipient: waiting for the first WebAuth account to claim"
+            }
+            "anonymous" -> lines += "Recipient: Anonymous (identity not recorded)"
+            else -> if (share.recipientEmail.isNotBlank()) lines += "Recipient: ${share.recipientEmail}"
+        }
+        lines += "Downloads: ${share.downloadCount} of ${share.maxDownloads}"
+        if (share.senderNote.isNotBlank()) {
+            lines += if (share.register == "legal") {
+                "Legal description: ${share.senderNote}"
+            } else {
+                "Note: ${share.senderNote}"
+            }
+        } else if (share.register == "legal") {
+            lines += "Legal description: not provided"
+        }
+        lines += ""
+        lines += "Activity register:"
+        if (events.length() == 0) {
+            lines += "• No activity recorded yet."
+        }
+        val limit = minOf(events.length(), 50)
+        for (index in 0 until limit) {
+            val event = events.optJSONObject(index) ?: continue
+            val whenText = shortDate(event.optString("accessed_at").ifBlank { null })
+            val who = event.optString("email").let { if (it.equals("anonymous", ignoreCase = true)) "Anonymous" else it }
+            val device = eventDevice(event)
+            val line = buildString {
+                append("• $whenText — ${eventLabel(event.optString("action"))}")
+                if (who.isNotBlank()) append(" — $who")
+                if (device.isNotBlank()) append(" ($device)")
+            }
+            lines += line
+        }
+        return lines.joinToString("\n")
+    }
+
+    private fun eventLabel(action: String): String = when (action) {
+        "share_created" -> "Shared"
+        "share_scanned" -> "Scanned"
+        "share_claimed" -> "Claimed"
+        "share_download" -> "Downloaded"
+        "share_denied" -> "Access denied"
+        "share_revoked" -> "Revoked"
+        "share_code_sent" -> "Email code sent"
+        "share_code_failed" -> "Email code failed"
+        else -> action.ifBlank { "Event" }.replace('_', ' ')
+    }
+
+    private fun eventDevice(event: JSONObject): String {
+        val note = event.optString("event_note")
+        val device = Regex("device=([^;]+)").find(note)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        return if (device.isBlank() || device.equals("unknown", ignoreCase = true)) "" else device
+    }
+
+    private fun confirmRevokeShare(share: DocumentShare) {
+        AlertDialog.Builder(this)
+            .setTitle("Revoke share?")
+            .setMessage(
+                "Revoke the ${share.shareLabel.lowercase()} share of \"${share.documentTitle.ifBlank { "this document" }}\"? " +
+                    "Anyone holding the QR code will no longer be able to open it."
+            )
+            .setNegativeButton("Keep", null)
+            .setPositiveButton("Revoke") { _, _ -> revokeShare(share) }
+            .show()
+    }
+
+    private fun revokeShare(share: DocumentShare) {
+        val token = token() ?: return
+        lifecycleScope.launch {
+            try {
+                val revoked = withContext(Dispatchers.IO) {
+                    VaultApi.revokeShare(token, share.documentId, share.id)
+                }
+                toast(if (revoked) "Share revoked." else "The share was already revoked.")
+                refreshShares()
+            } catch (exc: Exception) {
+                toast(exc.message ?: "Could not revoke the share.")
+            }
+        }
+    }
+
+    private fun chooseDocumentForShare() {
+        val token = token() ?: return
+        if (documents.isNotEmpty()) {
+            pickDocumentForShare(documents)
+            return
+        }
+        shareStatusView.setTextColor(Palette.SLATE)
+        shareStatusView.text = "Loading documents…"
+        lifecycleScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { VaultApi.listDocuments(token) }
+                accountIdentity = list.identity
+                documents = list.documents
+                if (documents.isEmpty()) {
+                    shareStatusView.setTextColor(Palette.MUTED)
+                    shareStatusView.text = "Upload and sign a document first."
+                    toast("Upload and sign a document first.")
+                } else {
+                    shareStatusView.text = ""
+                    pickDocumentForShare(documents)
+                }
+            } catch (exc: Exception) {
+                shareStatusView.setTextColor(Palette.RED)
+                shareStatusView.text = exc.message ?: "Could not load documents."
+            }
+        }
+    }
+
+    private fun pickDocumentForShare(docs: List<DocumentSummary>) {
+        if (docs.size == 1) {
+            showQrShareDialog(docs[0], token() ?: return)
+            return
+        }
+        val titles = docs.map { it.title.ifBlank { it.filename.ifBlank { "Document" } } }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Choose a document to share")
+            .setItems(titles) { _, which ->
+                val doc = docs.getOrNull(which) ?: return@setItems
+                showQrShareDialog(doc, token() ?: return@setItems)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showQrShareDialog(doc: DocumentSummary, authToken: String) {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+        content.addView(text(
+            "Choose how this PDF can be opened. Legal shares record a description and recipient in the legal share register; anonymous shares are kept in a separate register.",
+            13f, Palette.MUTED,
+        ))
+        val radioGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val privilegedButton = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Privileged legal"
+            textSize = 15f
+            setTextColor(Palette.PARCHMENT)
+            buttonTintList = ColorStateList.valueOf(Palette.GOLD)
+            tag = "privileged"
+        }
+        val anonymousButton = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Anonymous"
+            textSize = 15f
+            setTextColor(Palette.PARCHMENT)
+            buttonTintList = ColorStateList.valueOf(Palette.GOLD)
+            tag = "anonymous"
+        }
+        radioGroup.addView(privilegedButton)
+        radioGroup.addView(anonymousButton)
+        privilegedButton.isChecked = true
+        content.addView(radioGroup)
+        val typeHelp = text(
+            "Recipient must scan the QR in WebAuth. The first signed-in account to claim is recorded by email, time and device; only that account can then download the file.",
+            12f, Palette.SLATE,
+        ).apply { setPadding(0, dp(2), 0, dp(4)) }
+        content.addView(typeHelp)
+        val noteBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        noteBlock.addView(text("Legal share description", 12f, Palette.SLATE))
+        val noteInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            hint = "Explain why this document is being shared"
+            setHintTextColor(Palette.MUTED)
+            setTextColor(Palette.PARCHMENT)
+            minLines = 2
+            maxLines = 4
+            filters = arrayOf(InputFilter.LengthFilter(500))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setOnFocusChangeListener { _, _ -> Unit }
+        }
+        noteBlock.addView(noteInput)
+        noteBlock.addView(text(
+            "Optional. Recorded in the legal share register, the audit log and shown to the recipient.",
+            11f, Palette.MUTED,
+        ).apply { setPadding(0, dp(4), 0, 0) })
+        content.addView(noteBlock)
+        radioGroup.setOnCheckedChangeListener { _, checkedId ->
+            val anonymous = checkedId == anonymousButton.id
+            typeHelp.text = if (anonymous) {
+                "Anyone with the QR can download in WebAuth until it expires or reaches the limit. Access is recorded as Anonymous, so the recipient identity is not recorded."
+            } else {
+                "Recipient must scan the QR in WebAuth. The first signed-in account to claim is recorded by email, time and device; only that account can then download the file."
+            }
+            noteBlock.visibility = if (anonymous) View.GONE else View.VISIBLE
+        }
+
+        content.addView(text("Expires (days)", 12f, Palette.SLATE).apply {
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        val daysInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("7")
+            setSingleLine(true)
+        }
+        content.addView(daysInput)
+        content.addView(text("Downloads", 12f, Palette.SLATE).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        val downloadsInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("3")
+            setSingleLine(true)
+        }
+        content.addView(downloadsInput)
+
+        val status = text("", 12f, Palette.RED).apply { setPadding(0, dp(8), 0, 0) }
+        content.addView(status)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Share by QR — ${doc.title}")
+            .setView(content)
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        lateinit var createButton: android.widget.Button
+        createButton = primaryButton("Create QR share", R.drawable.ic_share) {
+            val days = daysInput.text.toString().toIntOrNull() ?: 0
+            val maxDownloads = downloadsInput.text.toString().toIntOrNull() ?: 0
+            if (days !in 1..30) {
+                status.text = "Expiry must be 1 to 30 days."
+                return@primaryButton
+            }
+            if (maxDownloads !in 1..20) {
+                status.text = "Download limit must be 1 to 20."
+                return@primaryButton
+            }
+            val shareType = if (radioGroup.checkedRadioButtonId == anonymousButton.id) "anonymous" else "privileged"
+            val description = if (shareType == "privileged") noteInput.text.toString().trim() else ""
+            status.setTextColor(Palette.MUTED)
+            status.text = "Creating QR share…"
+            createButton.isEnabled = false
+            lifecycleScope.launch {
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        VaultApi.shareDocument(
+                            authToken, doc.id, "", days, maxDownloads, description, shareType,
+                        )
+                    }
+                    dialog.dismiss()
+                    showQrShareCreated(result, doc)
+                    refreshShares()
+                } catch (exc: Exception) {
+                    createButton.isEnabled = true
+                    status.setTextColor(Palette.RED)
+                    status.text = exc.message ?: "Could not create the QR share."
+                }
+            }
+        }
+        content.addView(createButton)
+        dialog.show()
+    }
+
+    private fun showQrShareCreated(result: JSONObject, doc: DocumentSummary) {
+        val share = result.optJSONObject("share") ?: JSONObject()
+        val shareType = share.optString("share_type").ifBlank { "privileged" }
+        val shareLabel = share.optString("share_label").ifBlank {
+            if (shareType == "anonymous") "Anonymous" else "Privileged legal"
+        }
+        val payload = result.optString("qr_payload").ifBlank { result.optString("url") }
+        if (payload.isBlank()) {
+            toast("The share was created but no QR code was returned.")
+            return
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+        content.addView(text(shareLabel, 16f, Palette.GOLD, bold = true))
+        content.addView(text(doc.title, 14f, Palette.PARCHMENT).apply {
+            setPadding(0, dp(4), 0, dp(2))
+        })
+        val description = share.optString("sender_note").trim()
+        if (description.isNotBlank()) {
+            content.addView(text("Legal description: $description", 12f, Palette.SLATE).apply {
+                setPadding(0, dp(2), 0, dp(4))
+            })
+        }
+        val qr = ImageView(this).apply {
+            setImageBitmap(ShareQr.encode(payload, 720))
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            contentDescription = "WebAuth share QR code"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(300),
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(10)
+            }
+        }
+        content.addView(qr)
+        val hint = if (shareType == "anonymous") {
+            "Anyone with this QR can scan it in WebAuth and download the file until it expires or reaches the limit. Access is recorded as Anonymous."
+        } else {
+            "Have the recipient open WebAuth → Document Sharing → Scan share QR. The first signed-in account to claim this code is recorded as the recipient and only that account can download the file."
+        }
+        content.addView(text(hint, 13f, Palette.SLATE))
+        content.addView(text(
+            "Expires ${shortDate(share.optString("expires_at").ifBlank { null })} · " +
+                "${share.optInt("max_downloads", 0)} download(s)",
+            12f, Palette.MUTED,
+        ).apply { setPadding(0, dp(8), 0, 0) })
+
+        AlertDialog.Builder(this)
+            .setTitle("Share QR ready")
+            .setView(content)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Copy code") { _, _ ->
+                copySensitive("WebAuth share QR", payload, clearAfterMs = 120_000)
+                toast("Share code copied.")
+            }
+            .show()
+    }
+
+    private fun handleScannedQr(contents: String) {
+        val shareToken = ShareQr.parsePayload(contents)
+        if (shareToken != null) {
+            verifyScannedShare(shareToken)
+            return
+        }
+        val uuid = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+            .find(contents)?.value
+        if (uuid != null) {
+            verifyScannedDocument(contents)
+            return
+        }
+        toast("That QR is not a WebAuth document or share code.")
+    }
+
+    private fun verifyScannedShare(shareToken: String) {
+        val authToken = token() ?: return
+        shareStatusView.setTextColor(Palette.SLATE)
+        shareStatusView.text = "Checking share…"
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { VaultApi.scanShare(authToken, shareToken) }
+                shareStatusView.text = ""
+                showIncomingShare(result, shareToken, authToken)
+            } catch (exc: Exception) {
+                shareStatusView.setTextColor(Palette.RED)
+                shareStatusView.text = exc.message ?: "Could not open the share."
+                toast(exc.message ?: "Could not open the share.")
+            }
+        }
+    }
+
+    private fun showIncomingShare(result: JSONObject, shareToken: String, authToken: String) {
+        val shareJson = result.optJSONObject("share") ?: JSONObject()
+        val docJson = result.optJSONObject("document") ?: JSONObject()
+        val share = VaultApi.parseShare(shareJson, docJson.optString("title"))
+        val owner = result.optString("owner_display").ifBlank { share.ownerEmail }
+        val canClaim = result.optBoolean("can_claim", false)
+        val claimedByYou = result.optBoolean("claimed_by_you", false)
+        val title = share.documentTitle.ifBlank { docJson.optString("title").ifBlank { "Shared document" } }
+        val body = buildString {
+            appendLine(title)
+            appendLine()
+            appendLine("From: ${owner.ifBlank { "WebAuth user" }}")
+            appendLine("Type: ${share.shareLabel}")
+            appendLine("Expires: ${shortDate(share.expiresAt)}")
+            appendLine("Downloads remaining: ${share.remainingDownloads} of ${share.maxDownloads}")
+            if (share.senderNote.isNotBlank()) {
+                appendLine(
+                    if (share.shareType == "privileged") "Legal description: ${share.senderNote}"
+                    else "Note: ${share.senderNote}"
+                )
+            }
+            appendLine()
+            when (share.shareType) {
+                "privileged" -> when {
+                    canClaim -> append(
+                        "Accepting this privileged legal share binds it to ${prefs.email.orEmpty()} " +
+                            "and records the claim time and device. Only this account can then download it."
+                    )
+                    claimedByYou -> append("This privileged legal share is already claimed by your account.")
+                    else -> append(
+                        "This privileged legal share is claimed by ${share.claimedBy.ifBlank { "another account" }}."
+                    )
+                }
+                "anonymous" -> append(
+                    "This anonymous share can be opened by anyone holding the QR until it expires or reaches the limit. Access is recorded as Anonymous."
+                )
+                else -> append("This QR is not a WebAuth share.")
+            }
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(if (share.shareType == "privileged") "Privileged legal share" else "Anonymous share")
+            .setMessage(body)
+            .setNegativeButton("Close", null)
+        if (share.shareType != "email" && share.state == "active") {
+            val buttonLabel = if (canClaim) "Claim and download" else "Download PDF"
+            builder.setPositiveButton(buttonLabel) { _, _ ->
+                acceptAndDownloadShared(authToken, shareToken, share.id, title)
+            }
+        }
+        builder.show()
+    }
+
+    private fun acceptAndDownloadShared(
+        authToken: String,
+        shareToken: String,
+        shareId: String,
+        title: String,
+    ) {
+        shareStatusView.setTextColor(Palette.SLATE)
+        shareStatusView.text = "Downloading shared PDF…"
+        lifecycleScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    VaultApi.downloadSharedDocument(authToken, shareToken)
+                }
+                val dir = File(cacheDir, "signed-documents").apply { mkdirs() }
+                val safeId = (shareId.ifBlank { shareToken })
+                    .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+                    .take(80)
+                    .ifBlank { "shared" }
+                val file = File(dir, "received-$safeId.pdf")
+                val canonicalDir = dir.canonicalFile
+                if (!file.canonicalFile.path.startsWith(canonicalDir.path + File.separator)) {
+                    throw IllegalStateException("Invalid document name.")
+                }
+                file.writeBytes(bytes)
+                shareStatusView.text = ""
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    this@DocumentsActivity,
+                    "${packageName}.fileprovider",
+                    file,
+                )
+                AlertDialog.Builder(this@DocumentsActivity)
+                    .setTitle("Shared PDF downloaded")
+                    .setMessage(
+                        "$title\n\nThe download was recorded in the share register. " +
+                            "Open the PDF now or forward it from here."
+                    )
+                    .setPositiveButton("Open") { _, _ ->
+                        val open = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(uri, "application/pdf")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        try {
+                            startActivity(Intent.createChooser(open, "Open shared PDF"))
+                        } catch (_: Exception) {
+                            toast("No PDF viewer is available.")
+                        }
+                    }
+                    .setNeutralButton("Forward") { _, _ ->
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "application/pdf"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        try {
+                            startActivity(Intent.createChooser(send, "Forward shared PDF"))
+                        } catch (_: Exception) {
+                            toast("No app is available to forward the PDF.")
+                        }
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+                refreshShares()
+            } catch (exc: Exception) {
+                shareStatusView.setTextColor(Palette.RED)
+                shareStatusView.text = exc.message ?: "Could not download the shared PDF."
+                toast(exc.message ?: "Could not download the shared PDF.")
+            }
+        }
+    }
+
+    private fun prepareUpload(uri: Uri) {
+        val token = token() ?: return
+        val resolver = contentResolver
+        var name = "document.pdf"
+        var size = 0L
+        resolver.query(uri, null, null, null, null)?.use { cursor ->
+            val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (cursor.moveToFirst()) {
+                if (nameIndex >= 0) name = cursor.getString(nameIndex) ?: name
+                if (sizeIndex >= 0) size = cursor.getLong(sizeIndex)
+            }
+        }
+        if (size > 50L * 1024 * 1024) {
+            toast("That document is larger than 50 MB.")
+            return
+        }
+        val bytes = try {
+            resolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+        } catch (exc: Exception) {
+            toast(exc.message ?: "Could not read that document.")
+            return
+        }
+        val mime = resolver.getType(uri) ?: if (name.lowercase().endsWith(".pdf")) "application/pdf" else "image/*"
+        val identity = accountIdentity
+        val who = if (identity?.verified == true) {
+            "the IJS-verified practitioner ${identity.name.ifBlank { prefs.email.orEmpty() }}" +
+                identity.firm.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
+        } else {
+            "the personal WebAuth certificate for ${prefs.email.orEmpty()}"
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (identity?.verified == true) "Sign as verified practitioner?" else "Sign with your personal certificate?")
+            .setMessage(
+                "This signs the document with $who.\n\n" +
+                    "You will take a front-camera signing photo. It is stored privately with the signing " +
+                    "evidence for IJS legal/retention purposes and is not shown on the public verification page.\n\n" +
+                    "The signed PDF will be emailed to your account with a verification QR/link and can be forwarded."
+            )
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Continue") { _, _ ->
+                pendingUpload = PendingUpload(bytes, name, mime, token)
+                authenticateForSigning()
+            }
+            .show()
+    }
+
+    private fun withCamera(action: () -> Unit) {
+        if (checkSelfPermission(android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            action()
+        } else {
+            pendingCameraAction = action
+            cameraPermission.launch(android.Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun authenticateForSigning() {
+        val manager = BiometricManager.from(this)
+        if (manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) !=
+            BiometricManager.BIOMETRIC_SUCCESS
+        ) {
+            withCamera { launchSelfie() }
+            return
+        }
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    withCamera { launchSelfie() }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    pendingUpload = null
+                    toast(errString.toString())
+                }
+            },
+        )
+        prompt.authenticate(
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Confirm document signature")
+                .setSubtitle("Use your biometric to confirm this signing event.")
+                .setNegativeButtonText("Cancel")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                .build(),
+        )
+    }
+
+    private fun launchSelfie() {
+        selfieCapture.launch(Intent(this, SelfieCaptureActivity::class.java))
+    }
+
+    private fun uploadAndSign(
+        bytes: ByteArray,
+        name: String,
+        mime: String,
+        token: String,
+        selfie: ByteArray,
+    ) {
+        if (busy) return
+        busy = true
+        statusView.setTextColor(Palette.SLATE)
+        statusView.text = "Signing and emailing…"
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    VaultApi.signDocument(token, name, mime, bytes, name, "", selfie)
+                }
+                val delivered = result.optBoolean("emailed", false)
+                toast(if (delivered) "Signed. A copy was emailed to you." else "Signed. Email delivery failed; use Download.")
+                refreshDocuments()
+            } catch (exc: Exception) {
+                statusView.setTextColor(Palette.RED)
+                statusView.text = exc.message ?: "Could not sign the document."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    private fun showDocument(doc: DocumentSummary) {
+        val token = token() ?: return
+        lastDocumentId = doc.id
+        statusView.setTextColor(Palette.SLATE)
+        statusView.text = "Verifying…"
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { VaultApi.verifyDocument(token, doc.id) }
+                val events = withContext(Dispatchers.IO) { VaultApi.documentEvents(token, doc.id) }
+                statusView.text = ""
+                val checks = result.optJSONObject("checks")
+                val body = buildString {
+                    appendLine(doc.title)
+                    appendLine()
+                    appendLine(if (checks?.optBoolean("pades_valid") == true) "PAdES signature: valid" else "PAdES signature: invalid")
+                    appendLine(if (checks?.optBoolean("hash_match") == true) "Document hash: unchanged" else "Document hash: mismatch")
+                    appendLine(doc.signatureLevel)
+                    if (doc.selfieCaptured) appendLine("Signing photo: captured")
+                    checks?.optString("signature_time")?.takeIf { it.isNotBlank() }?.let { appendLine("Signed: $it") }
+                    appendLine()
+                    appendLine("Recent activity:")
+                    val shown = minOf(events.length(), 5)
+                    for (index in 0 until shown) {
+                        val event = events.optJSONObject(index) ?: continue
+                        val action = event.optString("action").ifBlank { "event" }
+                        val whenText = event.optString("accessed_at").replace('T', ' ').take(16)
+                        appendLine("• $action — $whenText")
+                    }
+                    appendLine()
+                    append("QR/link: ${doc.verifyUrl}")
+                }
+                val actions = LinearLayout(this@DocumentsActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), 0, dp(20), 0)
+                }
+                val dialog = AlertDialog.Builder(this@DocumentsActivity)
+                    .setTitle("Document verification")
+                    .setMessage(body)
+                    .setView(actions)
+                    .setNegativeButton("Close", null)
+                    .create()
+                actions.addView(outlineButton("Download", R.drawable.ic_document) {
+                    dialog.dismiss()
+                    download(doc, token)
+                })
+                actions.addView(outlineButton("Compare photo", R.drawable.ic_eye) {
+                    dialog.dismiss()
+                    openPhoto.launch("image/*")
+                })
+                actions.addView(outlineButton("Email secure link", R.drawable.ic_mail) {
+                    dialog.dismiss()
+                    showEmailShareDialog(doc, token)
+                })
+                actions.addView(primaryButton("Share by QR", R.drawable.ic_share) {
+                    dialog.dismiss()
+                    showQrShareDialog(doc, token)
+                })
+                dialog.show()
+            } catch (exc: Exception) {
+                statusView.setTextColor(Palette.RED)
+                statusView.text = exc.message ?: "Could not verify the document."
+            }
+        }
+    }
+
+    private fun showEmailShareDialog(doc: DocumentSummary, token: String) {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+        content.addView(text(
+            "The recipient gets an email with a link and a one-time code. The shared copy is " +
+                "encrypted at rest with a White Rabbit-held key. Expiry and download limits apply.",
+            13f, Palette.MUTED,
+        ))
+        content.addView(text("Recipient email", 12f, Palette.SLATE).apply {
+            setPadding(0, dp(14), 0, dp(4))
+        })
+        val emailInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            hint = "name@example.com"
+            setSingleLine(true)
+        }
+        content.addView(emailInput)
+
+        val limits = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val daysColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        daysColumn.addView(text("Expires (days)", 12f, Palette.SLATE))
+        val daysInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("7")
+            setSingleLine(true)
+        }
+        daysColumn.addView(daysInput)
+        val downloadsColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        downloadsColumn.addView(text("Downloads", 12f, Palette.SLATE))
+        val downloadsInput = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText("3")
+            setSingleLine(true)
+        }
+        downloadsColumn.addView(downloadsInput)
+        limits.addView(daysColumn)
+        limits.addView(downloadsColumn)
+        content.addView(limits)
+
+        val status = text("", 12f, Palette.RED).apply { setPadding(0, dp(8), 0, 0) }
+        content.addView(status)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Email secure link")
+            .setView(content)
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        lateinit var createButton: android.widget.Button
+        createButton = primaryButton("Create link", R.drawable.ic_mail) {
+            val recipient = emailInput.text.toString().trim()
+            if (!Patterns.EMAIL_ADDRESS.matcher(recipient).matches()) {
+                status.text = "Enter a valid recipient email address."
+                return@primaryButton
+            }
+            val days = daysInput.text.toString().toIntOrNull() ?: 0
+            val maxDownloads = downloadsInput.text.toString().toIntOrNull() ?: 0
+            if (days !in 1..30) {
+                status.text = "Expiry must be 1 to 30 days."
+                return@primaryButton
+            }
+            if (maxDownloads !in 1..20) {
+                status.text = "Download limit must be 1 to 20."
+                return@primaryButton
+            }
+            status.setTextColor(Palette.MUTED)
+            status.text = "Creating link…"
+            createButton.isEnabled = false
+            lifecycleScope.launch {
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        VaultApi.shareDocument(
+                            token, doc.id, recipient, days, maxDownloads,
+                            doc.title, "email",
+                        )
+                    }
+                    dialog.dismiss()
+                    showShareCreated(result)
+                    refreshShares()
+                } catch (exc: Exception) {
+                    createButton.isEnabled = true
+                    status.setTextColor(Palette.RED)
+                    status.text = exc.message ?: "Could not create the share link."
+                }
+            }
+        }
+        content.addView(createButton)
+        dialog.show()
+    }
+
+    private fun showShareCreated(result: JSONObject) {
+        val share = result.optJSONObject("share")
+        val url = result.optString("url")
+        val recipient = share?.optString("recipient_email").orEmpty()
+        val expires = share?.optString("expires_at").orEmpty()
+        val maxDownloads = share?.optInt("max_downloads", 0) ?: 0
+        val sent = result.optBoolean("email_sent", false)
+        val emailError = result.optString("email_error").orEmpty()
+        val message = buildString {
+            if (sent) {
+                appendLine("The link and one-time code were emailed to $recipient.")
+            } else {
+                appendLine("The link was created, but the email could not be sent.")
+                if (emailError.isNotBlank()) appendLine(emailError)
+            }
+            appendLine()
+            appendLine(url)
+            appendLine()
+            append("Expires $expires · $maxDownloads download(s).")
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+        }
+        content.addView(TextView(this).apply {
+            text = message
+            textSize = 14f
+            setTextIsSelectable(true)
+        })
+        AlertDialog.Builder(this)
+            .setTitle("Secure link created")
+            .setView(content)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Copy link") { _, _ ->
+                copyToClipboard(url)
+                toast("Link copied.")
+            }
+            .show()
+    }
+
+    private fun copyToClipboard(value: String) {
+        copySensitive("WebAuth Secure Share", value, clearAfterMs = 60_000)
+    }
+
+    private fun cleanStaleSelfies() {
+        val cutoff = System.currentTimeMillis() - 60 * 60 * 1000
+        cacheDir.listFiles { file ->
+            file.isFile && file.name.startsWith("signing-") &&
+                file.name.endsWith(".jpg") && file.lastModified() < cutoff
+        }?.forEach { it.delete() }
+    }
+
+    private fun cleanStaleDocuments() {
+        val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000
+        File(cacheDir, "signed-documents").listFiles { file ->
+            file.isFile && file.name.endsWith(".pdf") && file.lastModified() < cutoff
+        }?.forEach { it.delete() }
+    }
+
+    private fun download(doc: DocumentSummary, token: String) {
+        lifecycleScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) { VaultApi.downloadDocument(token, doc.id) }
+                // Never use a server-supplied filename as a path. The id is the
+                // only component, and the file stays inside signed-documents/.
+                val dir = File(cacheDir, "signed-documents").apply { mkdirs() }
+                val safeId = doc.id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+                    .take(80)
+                    .ifBlank { "document" }
+                val file = File(dir, "$safeId.pdf")
+                val canonicalDir = dir.canonicalFile
+                if (!file.canonicalFile.path.startsWith(canonicalDir.path + File.separator)) {
+                    throw IllegalStateException("Invalid document name.")
+                }
+                file.writeBytes(bytes)
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    this@DocumentsActivity,
+                    "${packageName}.fileprovider",
+                    file,
+                )
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/pdf"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(intent, "Open or forward signed PDF"))
+            } catch (exc: Exception) {
+                toast(exc.message ?: "Could not download the document.")
+            }
+        }
+    }
+
+    private fun launchScanner(prompt: String, mode: String) {
+        pendingScanMode = mode
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt(prompt)
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+        }
+        scanQr.launch(options)
+    }
+
+    private fun verifyScannedDocument(contents: String) {
+        val match = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").find(contents)
+        val id = match?.value
+        if (id == null) {
+            toast("That QR is not a WebAuth document code.")
+            return
+        }
+        val token = token() ?: return
+        lastDocumentId = id
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { VaultApi.verifyDocument(token, id) }
+                val doc = result.optJSONObject("document")
+                val checks = result.optJSONObject("checks")
+                val title = doc?.optString("title") ?: "Scanned document"
+                AlertDialog.Builder(this@DocumentsActivity)
+                    .setTitle(if (checks?.optBoolean("pades_valid") == true) "Authentic WebAuth document" else "Document could not be verified")
+                    .setMessage(
+                        "$title\n\n" +
+                            "PAdES: ${if (checks?.optBoolean("pades_valid") == true) "valid" else "invalid"}\n" +
+                            "Hash: ${if (checks?.optBoolean("hash_match") == true) "unchanged" else "mismatch"}\n" +
+                            (if (doc == null) "WebAuth signature"
+                     else "Signature: ${doc.optString("signature_level", "WebAuth signature")}") + "\n\n" +
+                            "Use Compare photo to check the printed document itself."
+                    )
+                    .setNeutralButton("Compare photo") { _, _ -> openPhoto.launch("image/*") }
+                    .setPositiveButton("Close", null)
+                    .show()
+            } catch (exc: Exception) {
+                toast(exc.message ?: "Could not verify the document.")
+            }
+        }
+    }
+
+    private fun comparePhoto(uri: Uri) {
+        val token = token() ?: return
+        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+        val mime = contentResolver.getType(uri) ?: "image/*"
+        val name = "photo.jpg"
+        val id = lastDocumentId
+        if (id == null) {
+            toast("Open a document before comparing a photo.")
+            return
+        }
+        statusView.setTextColor(Palette.SLATE)
+        statusView.text = "Comparing the photo with the registered document…"
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    VaultApi.compareDocument(token, id, name, mime, bytes)
+                }
+                statusView.text = ""
+                AlertDialog.Builder(this@DocumentsActivity)
+                    .setTitle(result.optString("headline", "Document comparison"))
+                    .setMessage(
+                        result.optString("summary") + "\n\n" +
+                            "Photo coverage: ${result.optString("percent")}%\n" +
+                            "Registered coverage: ${result.optString("ref_percent")}%\n\n" +
+                            "OCR evidence only."
+                    )
+                    .setPositiveButton("Close", null)
+                    .show()
+            } catch (exc: Exception) {
+                statusView.setTextColor(Palette.RED)
+                statusView.text = exc.message ?: "Could not compare the photo."
+            }
+        }
+    }
+
+    private fun toast(message: String) {
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    companion object {
+        const val EXTRA_TAB = "documents_tab"
+        const val TAB_DOCUMENTS = "documents"
+        const val TAB_SHARING = "sharing"
+        private const val SCAN_DOCUMENT = "document"
+        private const val SCAN_SHARE = "share"
+    }
+}

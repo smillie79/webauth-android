@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="wr_navy">#0B1B2B</color>
+    <color name="wr_navy_2">#12283D</color>
+    <color name="wr_navy_deep">#07111C</color>
+    <color name="wr_card">#0E2138</color>
+    <color name="wr_stroke">#1C3A57</color>
+    <color name="wr_input">#0A1726</color>
+    <color name="wr_gold">#D9A94B</color>
+    <color name="wr_gold_light">#F2C96B</color>
+    <color name="wr_parchment">#F2ECDF</color>
+    <color name="wr_slate">#A9B6C7</color>
+    <color name="wr_muted">#7F8EA3</color>
+    <color name="status_ok">#4FBF7F</color>
+    <color name="status_ok_dark">#123326</color>
+    <color name="status_bad">#E05555</color>
+    <color name="wr_black">#000000</color>
+    <color name="wr_transparent">#00000000</color>
+</resources>

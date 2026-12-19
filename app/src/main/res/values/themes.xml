@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.WhiteRabbitEnrol" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">@color/wr_gold</item>
+        <item name="colorPrimaryVariant">@color/wr_gold</item>
+        <item name="colorOnPrimary">@color/wr_navy_deep</item>
+        <item name="colorSecondary">@color/wr_gold_light</item>
+        <item name="colorOnSecondary">@color/wr_navy_deep</item>
+        <item name="android:windowBackground">@color/wr_navy_deep</item>
+        <item name="android:statusBarColor">@color/wr_navy_deep</item>
+        <item name="android:navigationBarColor">@color/wr_navy_deep</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">@color/wr_parchment</item>
+        <item name="android:textColorSecondary">@color/wr_slate</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+
+    <style name="Widget.WhiteRabbitEnrol.Button.Primary" parent="Widget.MaterialComponents.Button">
+        <item name="backgroundTint">@color/wr_gold</item>
+        <item name="android:textColor">@color/wr_navy_deep</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="Widget.WhiteRabbitEnrol.Button.Outline" parent="Widget.MaterialComponents.Button.OutlinedButton">
+        <item name="strokeColor">@color/wr_gold</item>
+        <item name="android:textColor">@color/wr_gold_light</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">16sp</item>
+    </style>
+
+    <style name="Widget.WhiteRabbitEnrol.Button.Text" parent="Widget.MaterialComponents.Button.TextButton">
+        <item name="android:textColor">@color/wr_slate</item>
+        <item name="cornerRadius">14dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:minHeight">46dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">15sp</item>
+    </style>
+
+    <style name="TextAppearance.WhiteRabbitEnrol.NavActive" parent="TextAppearance.MaterialComponents.Caption">
+        <item name="android:textSize">11sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textColor">@color/wr_gold</item>
+    </style>
+
+    <style name="TextAppearance.WhiteRabbitEnrol.NavInactive" parent="TextAppearance.MaterialComponents.Caption">
+        <item name="android:textSize">11sp</item>
+        <item name="android:textColor">@color/wr_slate</item>
+    </style>
+
+    <style name="Theme.WhiteRabbitEnrol.Dialog" parent="Theme.MaterialComponents.Dialog">
+        <item name="colorPrimary">@color/wr_gold</item>
+        <item name="colorPrimaryVariant">@color/wr_gold</item>
+        <item name="colorOnPrimary">@color/wr_navy_deep</item>
+        <item name="colorSecondary">@color/wr_gold_light</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowMinWidthMajor">92%</item>
+        <item name="android:windowMinWidthMinor">92%</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.78</item>
+        <item name="android:windowCloseOnTouchOutside">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">@color/wr_parchment</item>
+        <item name="android:textColorSecondary">@color/wr_slate</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

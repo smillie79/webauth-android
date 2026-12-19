@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/wr_navy">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/mail_link_title"
+            android:textColor="@color/wr_parchment"
+            android:textSize="28sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/mail_link_body"
+            android:textColor="@color/wr_slate"
+            android:textSize="15sp" />
+
+        <LinearLayout
+            android:id="@+id/mailForm"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:orientation="vertical">
+
+            <EditText
+                android:id="@+id/mailAddress"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="@string/mail_address_hint"
+                android:inputType="textEmailAddress"
+                android:singleLine="true"
+                android:textColor="@color/wr_parchment"
+                android:textColorHint="@color/wr_slate" />
+
+            <EditText
+                android:id="@+id/mailPassword"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:hint="@string/mail_password_hint"
+                android:inputType="textPassword"
+                android:singleLine="true"
+                android:textColor="@color/wr_parchment"
+                android:textColorHint="@color/wr_slate" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/linkMailButton"
+                style="@style/Widget.WhiteRabbitEnrol.Button.Primary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="@string/mail_link_button" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/mailStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:textColor="@color/wr_slate"
+            android:textSize="14sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/unlinkMailButton"
+            style="@style/Widget.WhiteRabbitEnrol.Button.Outline"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/mail_unlink_button"
+            android:visibility="gone" />
+    </LinearLayout>
+</ScrollView>

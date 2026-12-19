@@ -1,0 +1,1113 @@
+package au.com.webauth.ui
+
+import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
+import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import au.com.webauth.BiometricVault
+import au.com.webauth.EditItemActivity
+import au.com.webauth.KdfConfig
+import au.com.webauth.PairDeviceActivity
+import au.com.webauth.R
+import au.com.webauth.RecoverVaultActivity
+import au.com.webauth.RecoveryKitActivity
+import au.com.webauth.VaultApi
+import au.com.webauth.VaultApiException
+import au.com.webauth.VaultNetworkException
+import au.com.webauth.VaultCache
+import au.com.webauth.VaultCrypto
+import au.com.webauth.VaultItem
+import au.com.webauth.VaultPrefs
+import au.com.webauth.VaultSession
+import au.com.webauth.VaultSyncPolicy
+import com.google.android.material.button.MaterialButton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class VaultFragment : Fragment() {
+
+    private enum class State { LOADING, PAIR, CREATE, UNLOCK, VAULT }
+
+    private lateinit var prefs: VaultPrefs
+    private lateinit var stateHost: FrameLayout
+    private var state = State.LOADING
+    private var accountConfig: KdfConfig? = null
+    private var allItems: List<VaultItem> = emptyList()
+    private var syncJob: Job? = null
+    private var adapter: VaultItemAdapter? = null
+    private var searchField: EditText? = null
+    private var emptyView: TextView? = null
+    private var statusView: TextView? = null
+
+    override fun onCreateView(
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        savedInstanceState: Bundle?,
+    ): View {
+        val context = requireContext()
+        prefs = VaultPrefs(context)
+        val root = context.screenRoot()
+        stateHost = FrameLayout(context)
+        root.addView(stateHost, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f,
+        ))
+        return root
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        if (prefs.deviceToken == null && prefs.deviceId == 0) {
+            showPair()
+        } else {
+            loadAccount()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        when {
+            state == State.VAULT && VaultSession.vaultKey != null -> refreshItems()
+            state == State.UNLOCK && VaultSession.vaultKey != null -> showVault()
+            state == State.PAIR && (prefs.deviceToken != null || prefs.deviceId > 0) -> loadAccount()
+        }
+    }
+
+    // ---------------------------------------------------------------- pairing
+
+    private fun showPair() {
+        state = State.PAIR
+        val context = requireContext()
+        val scroll = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
+        val column = context.contentColumn()
+        scroll.addView(column)
+
+        column.addView(context.brandHeaderCentered(logoSizeDp = 84))
+        column.addView(context.text("Pair this device", 25f, Palette.PARCHMENT, bold = true, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(18) }
+        })
+        column.addView(context.text(
+            "Enter the 8-character code from another WebAuth device. " +
+                "New here? Request a code at admin@webauth.com.au.",
+            14f,
+            Palette.SLATE,
+            gravity = Gravity.CENTER,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(8) }
+        })
+        column.addView(context.primaryButton("Pair New Device", R.drawable.ic_qr_code) {
+            startActivity(Intent(context, PairDeviceActivity::class.java))
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(24) }
+        })
+        column.addView(context.text(
+            "This code can be used once and will expire shortly.",
+            12f,
+            Palette.MUTED,
+            gravity = Gravity.CENTER,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(12) }
+        })
+
+        stateHost.removeAllViews()
+        stateHost.addView(scroll)
+    }
+
+    private fun loadAccount() {
+        val initialToken = prefs.deviceToken
+        val realToken = initialToken?.takeIf { it != "signed-device" }
+        if (initialToken == null && prefs.deviceId == 0) return showPair()
+        state = State.LOADING
+        showLoading("Checking this device…")
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                var deviceId = prefs.deviceId
+                // Learn the device id from the legacy bearer before migration so an
+                // interruption after the server revokes the token can still resume.
+                if (deviceId == 0 && realToken != null) {
+                    VaultApi.setDeviceId(0)
+                    try {
+                        val legacy = withContext(Dispatchers.IO) { VaultApi.getAccount(realToken) }
+                        if (legacy.deviceId > 0) {
+                            deviceId = legacy.deviceId
+                            prefs.deviceId = deviceId
+                        }
+                    } catch (_: Exception) {
+                        // Migration below will surface a real failure.
+                    }
+                }
+
+                // Resume an interrupted migration; the server may already have revoked
+                // the bearer, so a failed register is followed by a signed probe.
+                if (deviceId > 0 && !prefs.deviceKeyRegistered && realToken != null) {
+                    VaultApi.setDeviceId(0)
+                    try {
+                        val id = withContext(Dispatchers.IO) {
+                            VaultApi.registerDeviceKey(realToken)
+                        }
+                        deviceId = id
+                        prefs.deviceId = id
+                        prefs.deviceKeyRegistered = true
+                    } catch (_: Exception) {
+                        // Probe with the registered key below.
+                    }
+                }
+
+                VaultApi.setDeviceId(deviceId)
+                val account = withContext(Dispatchers.IO) {
+                    VaultApi.getAccount(if (deviceId > 0) "" else (realToken ?: ""))
+                }
+                if (deviceId > 0) {
+                    prefs.deviceId = deviceId
+                    prefs.deviceKeyRegistered = true
+                    prefs.deviceToken = null
+                }
+                if (!isAdded) return@launch
+                val previousEpoch = prefs.vaultEpoch
+                if (!prefs.adoptVaultEpoch(account.vaultEpoch)) {
+                    // A server older than this device's stored floor is a
+                    // rollback, not a legitimate state change.
+                    prefs.clearBiometricMaterial()
+                    BiometricVault.resetKey()
+                    VaultSession.lock()
+                    statusView?.setTextColor(Palette.RED)
+                    statusView?.text = "The server reported an older vault epoch. Unlock refused; check the account before retrying."
+                    return@launch
+                }
+                if (account.vaultEpoch > previousEpoch) {
+                    prefs.clearBiometricMaterial()
+                    BiometricVault.resetKey()
+                }
+                prefs.email = account.email.ifBlank { prefs.email }
+                if (account.exists && account.kdfConfig != null) {
+                    accountConfig = account.kdfConfig
+                    prefs.saveKdf(account.kdfConfig)
+                    showUnlock()
+                } else {
+                    showCreate()
+                }
+            } catch (exc: Exception) {
+                if (!isAdded) return@launch
+                val cached = prefs.kdfConfig()
+                if (cached != null) {
+                    accountConfig = cached
+                    showUnlock(exc.message ?: "Could not reach the vault. Check your connection.")
+                } else {
+                    showError(exc.message ?: "Could not reach the vault.", retry = true)
+                }
+            }
+        }
+    }
+
+    private fun showCreate() {
+        state = State.CREATE
+        val context = requireContext()
+        val scroll = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
+        val column = context.contentColumn()
+        scroll.addView(column)
+
+        column.addView(context.brandHeaderCentered(logoSizeDp = 72))
+        column.addView(context.text("Create your vault", 25f, Palette.PARCHMENT, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14) }
+        })
+        val email = prefs.email.orEmpty()
+        if (email.isNotBlank()) {
+            column.addView(context.text(email, 13f, Palette.GOLD).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = context.dp(4) }
+            })
+        }
+        column.addView(context.text(
+            "Choose a long master passphrase. It never leaves this device. Write it down; there is no server reset yet.",
+            13f,
+            Palette.SLATE,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(8) }
+        })
+
+        val (passContainer, passField) = context.field("Master passphrase", "At least 12 characters", password = true)
+        column.addView(passContainer)
+        val (confirmContainer, confirmField) = context.field("Confirm master passphrase", "Repeat the passphrase", password = true)
+        column.addView(confirmContainer)
+
+        val status = context.text("", 13f, Palette.RED)
+        val create = context.primaryButton("Create Vault", R.drawable.ic_lock) {
+            val first = passField.text?.toString().orEmpty()
+            val second = confirmField.text?.toString().orEmpty()
+            when {
+                first.length < 12 -> status.text = "Use at least 12 characters."
+                first != second -> status.text = "The passphrases do not match."
+                else -> createVault(first, status)
+            }
+        }
+        create.tag = "create_button"
+        column.addView(create)
+        column.addView(status.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(8) }
+        })
+
+        stateHost.removeAllViews()
+        stateHost.addView(scroll)
+    }
+
+    private fun createVault(passphrase: String, status: TextView) {
+        val token = prefs.deviceToken ?: return showPair()
+        val button = stateHost.findViewWithTag<MaterialButton>("create_button")
+        button?.isEnabled = false
+        status.setTextColor(Palette.SLATE)
+        status.text = "Creating your vault. This can take a few seconds."
+        val generation = VaultSession.generation
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val email = prefs.email
+                val config = KdfConfig(salt = VaultCrypto.randomBytes(16))
+                val result = withContext(Dispatchers.IO) {
+                    val masterKey = VaultCrypto.deriveMasterKey(passphrase, config)
+                    val vaultKey = VaultCrypto.randomBytes(32)
+                    val auth = VaultCrypto.authToken(masterKey)
+                    val wrapped = VaultCrypto.wrapVaultKey(masterKey, vaultKey)
+                    check(VaultSession.generation == generation) { "Vault session ended." }
+                    VaultApi.createAccount(token, config, auth, wrapped.ciphertext, wrapped.nonce)
+                    Triple(masterKey, vaultKey, config)
+                }
+                if (VaultSession.generation != generation || VaultSession.vaultKey != null) {
+                    result.first.fill(0)
+                    result.second.fill(0)
+                    if (!isAdded) return@launch
+                    // The account was created; the user can still unlock with the
+                    // passphrase. Do not restore a session after the app locked.
+                    prefs.saveKdf(result.third)
+                    accountConfig = result.third
+                    showUnlock("Vault created. Unlock with your new passphrase.")
+                    return@launch
+                }
+                if (!isAdded) {
+                    result.first.fill(0)
+                    result.second.fill(0)
+                    return@launch
+                }
+                VaultSession.masterKey = result.first
+                VaultSession.vaultKey = result.second
+                VaultSession.vaultEpoch = 0
+                VaultSession.email = email
+                prefs.saveKdf(result.third)
+                accountConfig = result.third
+                showVault()
+                maybeOfferBiometrics(result.second) { maybeOfferRecoveryKit() }
+            } catch (exc: Exception) {
+                if (!isAdded) return@launch
+                button?.isEnabled = true
+                status.setTextColor(Palette.RED)
+                status.text = exc.message ?: "Could not create the vault."
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- unlock
+
+    private fun showUnlock(statusMessage: String? = null) {
+        state = State.UNLOCK
+        val context = requireContext()
+        val scroll = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
+        val column = context.contentColumn()
+        scroll.addView(column)
+
+        column.addView(context.brandHeaderCentered(logoSizeDp = 86))
+        column.addView(context.text("Unlock Your Vault", 25f, Palette.PARCHMENT, bold = true, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14) }
+        })
+        column.addView(context.text(prefs.email.orEmpty(), 13f, Palette.GOLD, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(4) }
+        })
+
+        val (passContainer, passField) = context.field("Master passphrase", "Your master passphrase", password = true)
+        passContainer.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = context.dp(14) }
+        passField.imeOptions = EditorInfo.IME_ACTION_DONE
+        passField.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                unlock(passField.text?.toString().orEmpty(), passField)
+                true
+            } else false
+        }
+        column.addView(passContainer)
+
+        val status = context.text(statusMessage.orEmpty(), 13f, Palette.RED, gravity = Gravity.CENTER).apply {
+            tag = "unlock_status"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(8) }
+        }
+        val unlockButton = context.primaryButton("Unlock", R.drawable.ic_lock_open) {
+            unlock(passField.text?.toString().orEmpty(), passField)
+        }
+        unlockButton.tag = "unlock_button"
+        column.addView(unlockButton)
+        column.addView(status)
+
+        column.addView(context.text("Or use biometric after first unlock", 12f, Palette.MUTED, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14) }
+        })
+
+        val fingerprint = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setPadding(0, context.dp(12), 0, context.dp(12))
+        }
+        fingerprint.addView(context.icon(R.drawable.ic_fingerprint, 54, Palette.GOLD))
+        fingerprint.addView(context.text("Use Fingerprint", 18f, Palette.PARCHMENT, bold = true, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(6) }
+        })
+        val biometricReady = prefs.biometricEnabled && BiometricVault.available(context)
+        if (!biometricReady) {
+            fingerprint.alpha = 0.55f
+        }
+        fingerprint.setOnClickListener {
+            if (biometricReady) {
+                unlockWithBiometrics(status)
+            } else {
+                status.setTextColor(Palette.SLATE)
+                status.text = "Unlock with your passphrase first to enable biometric unlock."
+            }
+        }
+        column.addView(fingerprint)
+
+        column.addView(context.divider())
+        column.addView(context.textLink("Recovery Kit", Palette.PARCHMENT) {
+            startActivity(Intent(context, RecoveryKitActivity::class.java))
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        })
+        column.addView(context.textLink("Recover with recovery code", Palette.GOLD) {
+            startActivity(Intent(context, RecoverVaultActivity::class.java))
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(2) }
+        })
+
+        stateHost.removeAllViews()
+        stateHost.addView(scroll)
+    }
+
+    private fun unlock(passphrase: String, passField: EditText) {
+        if (passphrase.isBlank()) return
+        val token = prefs.deviceToken ?: return showPair()
+        val config = accountConfig ?: prefs.kdfConfig() ?: return
+        val status = stateHost.findViewWithTag<TextView>("unlock_status")
+        val button = stateHost.findViewWithTag<MaterialButton>("unlock_button")
+        button?.isEnabled = false
+        passField.isEnabled = false
+        status?.setTextColor(Palette.SLATE)
+        status?.text = "Deriving key…"
+        val generation = VaultSession.generation
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    fun attempt(input: String, normalize: Boolean): Triple<ByteArray, ByteArray, Int> {
+                        val masterKey = VaultCrypto.deriveMasterKey(input, config, normalize)
+                        val auth = VaultCrypto.authToken(masterKey)
+                        val unlocked = VaultApi.unlock(token, auth)
+                        val vaultKey = VaultCrypto.unwrapVaultKey(
+                            masterKey,
+                            unlocked.wrappedVaultKey,
+                            unlocked.wrappedVaultKeyNonce,
+                        )
+                        return Triple(masterKey, vaultKey, unlocked.vaultEpoch)
+                    }
+                    // New vaults use NFC. A pre-1.11.4 non-NFC passphrase still
+                    // unlocks by retrying the exact bytes after a 401.
+                    val normalized = java.text.Normalizer.normalize(
+                        passphrase,
+                        java.text.Normalizer.Form.NFC,
+                    )
+                    try {
+                        attempt(normalized, normalize = true)
+                    } catch (first: VaultApiException) {
+                        if (first.status != 401 || normalized == passphrase) throw first
+                        attempt(passphrase, normalize = false)
+                    }
+                }
+                if (!isAdded || VaultSession.generation != generation || VaultSession.vaultKey != null) {
+                    result.first.fill(0)
+                    result.second.fill(0)
+                    return@launch
+                }
+                if (!prefs.adoptVaultEpoch(result.third)) {
+                    result.first.fill(0)
+                    result.second.fill(0)
+                    status?.setTextColor(Palette.RED)
+                    status?.text = "The server reported an older vault epoch. Unlock refused."
+                    return@launch
+                }
+                VaultSession.masterKey = result.first
+                VaultSession.vaultKey = result.second
+                VaultSession.vaultEpoch = result.third
+                VaultSession.email = prefs.email
+                prefs.saveKdf(config)
+                showVault()
+                maybeOfferBiometrics(result.second) { maybeOfferRecoveryKit() }
+            } catch (exc: Exception) {
+                if (!isAdded) return@launch
+                button?.isEnabled = true
+                passField.isEnabled = true
+                status?.setTextColor(Palette.RED)
+                status?.text = when {
+                    exc is VaultNetworkException ->
+                        "You're offline. Connect to the internet and try again."
+                    else -> exc.message ?: "Could not unlock the vault."
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ vault
+
+    private fun maybeOfferRecoveryKit() {
+        if (!isAdded || prefs.hasRecovery || prefs.recoveryNudgeShown) return
+        prefs.recoveryNudgeShown = true
+        AlertDialog.Builder(requireContext())
+            .setTitle("Protect your vault")
+            .setMessage(
+                "Without a recovery kit, a forgotten master passphrase means this vault " +
+                    "cannot be recovered. Create one now?"
+            )
+            .setPositiveButton("Create recovery kit") { _, _ ->
+                startActivity(Intent(requireContext(), RecoveryKitActivity::class.java))
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun showVault() {
+        val context = requireContext()
+        if (VaultSession.vaultKey == null) {
+            showUnlock()
+            return
+        }
+        state = State.VAULT
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(context.dp(20), context.dp(8), context.dp(20), 0)
+        }
+
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = context.dp(56)
+        }
+        header.addView(context.text("Password Vault", 22f, Palette.PARCHMENT, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(context.textLink("Lock", Palette.SLATE) {
+            lockVault()
+        })
+        root.addView(header)
+
+        val searchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(4); bottomMargin = context.dp(10) }
+        }
+        val search = EditText(context).apply {
+            hint = "Search logins..."
+            setHintTextColor(Palette.MUTED)
+            setTextColor(Palette.PARCHMENT)
+            textSize = 15f
+            setSingleLine(true)
+            background = ContextCompat.getDrawable(context, R.drawable.bg_input)
+            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
+            compoundDrawablePadding = context.dp(10)
+            setCompoundDrawableTintList(ColorStateList.valueOf(Palette.SLATE))
+            layoutParams = LinearLayout.LayoutParams(0, context.dp(50), 1f)
+        }
+        searchField = search
+        searchRow.addView(search)
+        val add = ImageButton(context).apply {
+            setImageResource(R.drawable.ic_add)
+            imageTintList = ColorStateList.valueOf(Palette.NAVY)
+            background = ContextCompat.getDrawable(context, R.drawable.bg_gold_button)
+            contentDescription = "Add login"
+            setPadding(context.dp(13), context.dp(13), context.dp(13), context.dp(13))
+            layoutParams = LinearLayout.LayoutParams(context.dp(50), context.dp(50)).apply {
+                marginStart = context.dp(10)
+            }
+            setOnClickListener {
+                startActivity(Intent(context, EditItemActivity::class.java))
+            }
+        }
+        searchRow.addView(add)
+        root.addView(searchRow)
+
+        val listFrame = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+        }
+        val recycler = RecyclerView(context).apply {
+            layoutManager = LinearLayoutManager(context)
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = false
+            setPadding(0, 0, 0, context.dp(20))
+        }
+        val itemAdapter = VaultItemAdapter(
+            onClick = { item -> startActivity(EditItemActivity.intent(context, item)) },
+            onMenu = { anchor, item -> showItemMenu(anchor, item) },
+        )
+        adapter = itemAdapter
+        recycler.adapter = itemAdapter
+        listFrame.addView(recycler, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+        val empty = context.text(
+            "No passwords yet.\nTap + to add your first login.",
+            14f,
+            Palette.SLATE,
+            gravity = Gravity.CENTER,
+        ).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            )
+        }
+        emptyView = empty
+        listFrame.addView(empty)
+        root.addView(listFrame)
+
+        val status = context.text("", 12f, Palette.MUTED, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = context.dp(4) }
+        }
+        statusView = status
+        root.addView(status)
+
+        search.doAfterTextChanged { filterItems() }
+
+        stateHost.removeAllViews()
+        stateHost.addView(root)
+        allItems = VaultCache(context).load(VaultSession.vaultKey)
+        filterItems()
+        refreshItems()
+    }
+
+    private fun lockVault() {
+        syncJob?.cancel()
+        syncJob = null
+        allItems = emptyList()
+        searchField?.setText("")
+        VaultSession.lock()
+    }
+
+    private fun refreshItems() {
+        val context = requireContext()
+        val token = prefs.deviceToken ?: return
+        val operation = VaultSession.currentContext() ?: return
+        val key = operation.vaultKey
+        val generation = operation.generation
+        if (allItems.isEmpty()) {
+            allItems = VaultCache(context).load(key)
+            filterItems()
+        }
+        syncJob?.cancel()
+        syncJob = viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val remote = withContext(Dispatchers.IO) { VaultApi.listItems(token) }
+                var truncationIssue = false
+                var tombstoneIssue = false
+                val knownIds = prefs.knownItemIds()
+                val remoteIds = remote.map { it.id }.toSet()
+                val remoteLiveIds = remote.filterNot { it.deleted }.map { it.id }.toSet()
+                if (knownIds.isNotEmpty() && !knownIds.all { it in remoteIds }) {
+                    truncationIssue = true
+                }
+                // A real deletion increments the version and, from 1.11.3, carries
+                // an encrypted tombstone that authenticates the delete.
+                for (item in remote) {
+                    if (!item.deleted) continue
+                    val lastLive = prefs.itemLiveVersion(item.id)
+                    val authenticated = try {
+                        if (item.format < 2 || item.ciphertext.isEmpty()) {
+                            // Legacy tombstone: no verifiable ciphertext.
+                            true
+                        } else {
+                            val decrypted = VaultCrypto.decryptItemWithFormat(
+                                key,
+                                item.id,
+                                item.type,
+                                item.version,
+                                item.ciphertext,
+                                item.nonce,
+                                allowLegacyV1 = false,
+                            )
+                            decrypted.format == 2 &&
+                                org.json.JSONObject(decrypted.plaintext).optBoolean("deleted", false)
+                        }
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!authenticated || VaultSyncPolicy.tombstoneIsInjection(lastLive, item.version)) {
+                        tombstoneIssue = true
+                    } else {
+                        prefs.noteItemVersion(item.id, item.version)
+                    }
+                }
+                if (truncationIssue || tombstoneIssue) {
+                    // Keep the last known-good cache and surface the discrepancy.
+                    statusView?.setTextColor(Palette.RED)
+                    statusView?.text = "Integrity warning: the server returned an incomplete or rolled-back item set; showing the last known-good cache."
+                    return@launch
+                }
+                val badItemIds = mutableSetOf<String>()
+                val formats = mutableMapOf<String, Int>()
+                val decrypted = withContext(Dispatchers.Default) {
+                    remote.filterNot { it.deleted }.mapNotNull { item ->
+                        try {
+                            val highWater = prefs.itemVersionHighWater(item.id)
+                            if (item.version < highWater) {
+                                throw IllegalStateException("Rollback detected for ${item.id}")
+                            }
+                            val decryptedItem = VaultCrypto.decryptItemWithFormat(
+                                key,
+                                item.id,
+                                item.type,
+                                item.version,
+                                item.ciphertext,
+                                item.nonce,
+                                allowLegacyV1 = !prefs.itemFormatIsV2(item.id),
+                            )
+                            if (decryptedItem.format == 2) {
+                                // Remember that this item authenticated as v2 even
+                                // if this device never wrote it. Otherwise a later
+                                // v1 substitution would decrypt through the legacy
+                                // fallback and be migrated as the newest version.
+                                prefs.noteItemFormatV2(item.id)
+                            }
+                            prefs.noteItemVersion(item.id, item.version)
+                            prefs.noteItemLiveVersion(item.id, item.version)
+                            formats[item.id] = decryptedItem.format
+                            VaultItem.fromJson(item.id, item.version, decryptedItem.plaintext)
+                        } catch (_: Exception) {
+                            badItemIds.add(item.id)
+                            null
+                        }
+                    }
+                }
+                if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
+                var migrated = 0
+                var migrationFailed = 0
+                // Never auto-migrate on a device with no floor: a fresh or
+                // re-paired client cannot tell a rolled-back server from a
+                // legitimate one, and migration would make the rollback permanent.
+                val canMigrate = VaultSyncPolicy.canAutoMigrate(knownIds)
+                val migratedItems = withContext(Dispatchers.IO) {
+                    val result = ArrayList<VaultItem>(decrypted.size)
+                    for (item in decrypted) {
+                        if (!VaultSession.isCurrent(generation)) break
+                        if (prefs.itemFormatIsV2(item.id) || formats[item.id] == 2 || !canMigrate) {
+                            result.add(item)
+                            continue
+                        }
+                        try {
+                            val targetVersion = item.version + 1
+                            val encrypted = VaultCrypto.encryptItem(
+                                key,
+                                item.id,
+                                item.type,
+                                targetVersion,
+                                item.toJson(),
+                            )
+                            val newVersion = VaultApi.putItem(
+                                token,
+                                item.id,
+                                item.type,
+                                encrypted.ciphertext,
+                                encrypted.nonce,
+                                item.version,
+                                operation.epoch,
+                            )
+                            if (!VaultSession.isCurrent(generation)) break
+                            prefs.noteItemVersion(item.id, newVersion)
+                            prefs.noteItemLiveVersion(item.id, newVersion)
+                            prefs.noteItemFormatV2(item.id)
+                            migrated++
+                            result.add(item.copy(version = newVersion))
+                        } catch (_: Exception) {
+                            // Leave the item at v1; do not claim an upgrade that
+                            // did not commit, and do not fail the whole sync.
+                            migrationFailed++
+                            result.add(item)
+                        }
+                    }
+                    result
+                }
+                if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
+                // Items that failed verification fall back to their last
+                // known-good cached copy; one bad row no longer blocks the rest.
+                val visibleItems = if (badItemIds.isEmpty()) {
+                    migratedItems
+                } else {
+                    val byId = migratedItems.associateBy { it.id }.toMutableMap()
+                    for (item in VaultCache(context).load(key)) {
+                        if (item.id in badItemIds) byId[item.id] = item
+                    }
+                    byId.values.toList()
+                }
+                prefs.noteKnownItemIds(remoteLiveIds)
+                allItems = visibleItems
+                if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
+                VaultCache(context).save(visibleItems, key)
+                if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
+                filterItems()
+                statusView?.setTextColor(Palette.MUTED)
+                statusView?.text = "Synced · ${visibleItems.size} items" +
+                    if (migrated > 0) " · migrated $migrated legacy" else "" +
+                    if (migrationFailed > 0) " · $migrationFailed kept at v1" else "" +
+                    if (badItemIds.isNotEmpty()) " · ${badItemIds.size} not verified" else ""
+            } catch (exc: Exception) {
+                if (!isAdded) return@launch
+                if (exc is VaultApiException && exc.status == 409) {
+                    VaultSession.lock()
+                    return@launch
+                }
+                statusView?.text = if (allItems.isNotEmpty()) {
+                    "Offline · showing cached items"
+                } else {
+                    exc.message ?: "Could not sync the vault."
+                }
+            }
+        }
+    }
+
+    private fun filterItems() {
+        val query = searchField?.text?.toString()?.trim()?.lowercase().orEmpty()
+        val filtered = if (query.isEmpty()) {
+            allItems
+        } else {
+            allItems.filter { item ->
+                item.title.lowercase().contains(query) ||
+                    item.username.lowercase().contains(query) ||
+                    item.url.lowercase().contains(query) ||
+                    item.folder.lowercase().contains(query)
+            }
+        }
+        adapter?.submit(filtered)
+        emptyView?.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun showItemMenu(anchor: View, item: VaultItem) {
+        val popup = PopupMenu(requireContext(), anchor)
+        popup.menu.add(0, 1, 0, "Edit")
+        popup.menu.add(0, 2, 1, "Delete")
+        popup.setOnMenuItemClickListener {
+            when (it.itemId) {
+                1 -> {
+                    startActivity(EditItemActivity.intent(requireContext(), item))
+                    true
+                }
+                2 -> {
+                    confirmDelete(item)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun confirmDelete(item: VaultItem) {
+        AlertDialog.Builder(requireContext())
+            .setTitle("Delete login")
+            .setMessage("Delete “${item.title}”? It will be removed from synced devices.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ -> deleteItem(item) }
+            .show()
+    }
+
+    private fun deleteItem(item: VaultItem) {
+        val token = prefs.deviceToken ?: return
+        val context = VaultSession.currentContext() ?: return
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val newVersion = withContext(Dispatchers.IO) {
+                    check(VaultSession.isCurrent(context.generation)) { "Vault locked." }
+                    VaultApi.deleteItem(
+                        token,
+                        item.id,
+                        item.type,
+                        item.version,
+                        context.vaultKey,
+                        context.epoch,
+                    )
+                }
+                prefs.noteItemVersion(item.id, newVersion)
+                allItems = allItems.filterNot { it.id == item.id }
+                filterItems()
+                refreshItems()
+            } catch (exc: Exception) {
+                android.widget.Toast.makeText(requireContext(), exc.message ?: "Delete failed", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- biometrics
+
+    /** Offers fingerprint unlock; [then] runs once the offer is closed (or right away if none is shown). */
+    private fun maybeOfferBiometrics(vaultKey: ByteArray, then: () -> Unit = {}) {
+        val context = requireContext()
+        if (prefs.biometricEnabled || !BiometricVault.available(context)) {
+            then()
+            return
+        }
+        var enabling = false
+        AlertDialog.Builder(context)
+            .setTitle("Enable biometric unlock?")
+            .setMessage("Use your fingerprint to open the vault next time. Your master passphrase still works.")
+            .setNegativeButton("Not now", null)
+            .setPositiveButton("Enable") { _, _ ->
+                enabling = true
+                enableBiometrics(vaultKey)
+            }
+            // Don't stack a second dialog behind the fingerprint sheet; the
+            // recovery nudge is offered on the next unlock instead.
+            .setOnDismissListener { if (!enabling) then() }
+            .show()
+    }
+
+    private fun enableBiometrics(key: ByteArray) {
+        val context = requireContext()
+        if (!BiometricVault.available(context)) {
+            android.widget.Toast.makeText(context, "No strong biometric is enrolled on this device.", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val generation = VaultSession.generation
+        val cipher = try {
+            BiometricVault.encryptCipher()
+        } catch (_: Exception) {
+            android.widget.Toast.makeText(context, "Biometric setup failed.", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val prompt = BiometricPrompt(
+            requireActivity(),
+            ContextCompat.getMainExecutor(context),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    try {
+                        if (!VaultSession.isCurrent(generation)) return
+                        val encrypted = result.cryptoObject?.cipher?.doFinal(key) ?: return
+                        prefs.biometricCiphertext = VaultCrypto.b64(encrypted)
+                        prefs.biometricNonce = VaultCrypto.b64(cipher.iv)
+                        prefs.biometricEnabled = true
+                        android.widget.Toast.makeText(context, "Biometric unlock enabled.", android.widget.Toast.LENGTH_SHORT).show()
+                    } catch (_: Exception) {
+                        android.widget.Toast.makeText(context, "Biometric setup failed.", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    android.widget.Toast.makeText(context, errString, android.widget.Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+        prompt.authenticate(
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock WebAuth vault")
+                .setNegativeButtonText("Cancel")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                .build(),
+            BiometricPrompt.CryptoObject(cipher),
+        )
+    }
+
+    private fun unlockWithBiometrics(status: TextView) {
+        val context = requireContext()
+        val encrypted = prefs.biometricCiphertext
+        val nonce = prefs.biometricNonce
+        if (encrypted == null || nonce == null) {
+            prefs.biometricEnabled = false
+            status.setTextColor(Palette.RED)
+            status.text = "Biometric unlock is not set up. Use your passphrase."
+            return
+        }
+        val generation = VaultSession.generation
+        val cipher = try {
+            BiometricVault.decryptCipher(VaultCrypto.unb64(nonce))
+        } catch (_: Exception) {
+            status.setTextColor(Palette.RED)
+            status.text = "Biometric unlock failed. Use your passphrase."
+            return
+        }
+        val prompt = BiometricPrompt(
+            requireActivity(),
+            ContextCompat.getMainExecutor(context),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    try {
+                        val key = result.cryptoObject?.cipher?.doFinal(VaultCrypto.unb64(encrypted)) ?: return
+                        if (VaultSession.generation != generation || VaultSession.vaultKey != null) {
+                            key.fill(0)
+                            status.setTextColor(Palette.RED)
+                            status.text = "Vault locked. Try again."
+                            return
+                        }
+                        VaultSession.vaultKey = key
+                        VaultSession.masterKey = null
+                        VaultSession.vaultEpoch = prefs.vaultEpoch
+                        VaultSession.email = prefs.email
+                        showVault()
+                    } catch (_: Exception) {
+                        status.setTextColor(Palette.RED)
+                        status.text = "Biometric unlock failed. Use your passphrase."
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    status.setTextColor(Palette.RED)
+                    status.text = errString
+                }
+            },
+        )
+        prompt.authenticate(
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock WebAuth vault")
+                .setNegativeButtonText("Cancel")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                .build(),
+            BiometricPrompt.CryptoObject(cipher),
+        )
+    }
+
+    // ----------------------------------------------------------------- helpers
+
+    private fun showLoading(message: String) {
+        val context = requireContext()
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(context.dp(24), context.dp(24), context.dp(24), context.dp(24))
+        }
+        column.addView(ProgressBar(context))
+        column.addView(context.text(message, 14f, Palette.SLATE, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14) }
+        })
+        stateHost.removeAllViews()
+        stateHost.addView(column, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+    }
+
+    private fun showError(message: String, retry: Boolean) {
+        val context = requireContext()
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(context.dp(28), context.dp(28), context.dp(28), context.dp(28))
+        }
+        column.addView(context.icon(R.drawable.ic_info, 44, Palette.GOLD))
+        column.addView(context.text(message, 14f, Palette.SLATE, gravity = Gravity.CENTER).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = context.dp(14) }
+        })
+        if (retry) {
+            column.addView(context.primaryButton("Retry", R.drawable.ic_refresh) { loadAccount() })
+        }
+        stateHost.removeAllViews()
+        stateHost.addView(column, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+    }
+    override fun onDestroyView() {
+        syncJob?.cancel()
+        syncJob = null
+        super.onDestroyView()
+    }
+
+}

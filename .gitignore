@@ -1,0 +1,19 @@
+# Build outputs and local configuration
+.gradle/
+.kotlin/
+build/
+**/build/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+*.pw
+google-services.json
+
+# Internal backups and release artefacts
+*.bak*
+backups-*/
+dist/
+play-store/
+archive/
