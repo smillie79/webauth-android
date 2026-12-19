@@ -16,9 +16,9 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-19)
 
-- **122 JVM unit tests** pass.
-- **87 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **Measured combined coverage:** 37.8% line, 28.4% branch, 38.5% instruction, 42.6% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
+- **127 JVM unit tests** pass.
+- **89 Android instrumentation tests** pass on an Android 14 API 34 emulator.
+- **Measured combined coverage:** 38.0% line, 28.7% branch, 38.7% instruction, 42.8% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
 
@@ -49,7 +49,7 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 
 ## Known gaps (not yet adequate)
 
-- Genuine OS process death is now covered by `D23ProcessDeathInstrumentedTest` for three Room commit points (sync commit, deletion confirmation, signing completion) using the debug-only `:crashvictim` process — a real `Process.killProcess` while the transaction is open. Still open: process death during the legacy cutover itself (needs a multi-process fixture), and end-to-end failure tests against a test backend.
+- Genuine OS process death is now covered by `D23ProcessDeathInstrumentedTest` at five commit points (sync commit, deletion confirmation, signing completion, legacy import and final cutover) using the debug-only `:crashvictim` process — a real `Process.killProcess` while a transaction or migration is in flight, followed by reopen and retry. Still open: end-to-end failure tests against a real test backend, and the manual on-device trial (`docs/QA_ROOM_CUTOVER.md`) which is the gate for enabling `ROOM_CUTOVER_ENABLED` by default.
 - No memory-pressure / low-RAM / large-file stress test on a constrained device or emulator.
 - No end-to-end network interruption, retry, timeout or server-integration tests against a test backend.
 - No instrumentation coverage for biometric prompt, camera/selfie capture, QR scanner or the full signing flow.
