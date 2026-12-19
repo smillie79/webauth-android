@@ -2,6 +2,24 @@
 
 All notable changes to the White Rabbit WebAuth Android client are recorded here.
 
+## 1.13.3 (64) — consistency and recovery (development, 2026-12-19)
+
+Unreleased development branch (`release/1.13.3`). Google Play production and `webauth.com.au/source/` remain 1.13.1 (62). Architecture and backend contracts are frozen in `docs/CONSISTENCY_ARCHITECTURE.md` and `docs/BACKEND_CONTRACTS.md`; implementation has started.
+
+### Implemented so far
+
+- **Room transactional consistency store** (Room 2.8.5 + KSP): encrypted-payload vault item records, deletion operations, signing operations with separate signing/delivery state, document publication revisions and sync metadata.
+- **`VaultRepository`** application-scoped coordinator: canonical operation payload binding (`409 operation_payload_mismatch` semantics), durable deletion intent before submit, transactional confirmation/rejection restoration/reconciliation, monotonic signing and delivery state machines, revision-guarded document publication, local-first eligible item loading with quarantine only for affected unresolved deletions.
+- **`AtomicFiles`**: temp file in destination directory, bounded copy, flush + fd sync, atomic move/replace with no delete-then-copy fallback, stale temp cleanup that preserves active files and tolerates clock jumps.
+- **Mandatory signing photograph**: client checks non-empty selfie before signing; `VaultApi.signDocument` no longer accepts a null/optional photograph.
+- **Error classification foundation**: `TransportErrorClassifier` and transport exception mapping; `VaultApi.request()` and `downloadToFile()` oversized success/error responses are classified as response-too-large, not network failure; document downloads use atomic replacement.
+- **Tests**: 80 JVM unit tests and 20 Android instrumentation tests (including Room repository failure/transaction/state tests); measured combined coverage 22.7% line / 17.1% branch (up from 12.2% / 11.3%).
+- `docs/CONSISTENCY_ARCHITECTURE.md` and `docs/BACKEND_CONTRACTS.md` added.
+
+### Still open before 1.13.3 release
+
+- Wire `VaultFragment`, `SecurityActivity` and `DocumentsActivity` network/signing/deletion flows fully through `VaultRepository` and Room; migration from existing cache/prefs; server operation/reconciliation/delivery contracts and tests; remaining P1-01..P1-23 end-to-end regression tests (P1-08/09/10/15/17/18/20/21/22/23 have repository/unit coverage; P1-04/05/14/22 have unit/atomic coverage; end-to-end process-death and UI flows remain); delivery outbox/reconciliation server integration; activity refactor; coverage floors/lint baseline/API 26/36 matrix.
+
 ## 1.13.2 (63) — reliability update (prepared 2026-12-19)
 
 Source version 1.13.2 (63) is prepared for the next Google Play release. Google Play production remains 1.13.1 (62) until the 1.13.2 rollout completes. This source has not completed an independent security audit or a full device/process-death test programme; see [docs/TESTING.md](docs/TESTING.md) for the measured baseline and known gaps.

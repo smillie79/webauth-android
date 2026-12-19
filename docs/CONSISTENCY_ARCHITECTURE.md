@@ -1,0 +1,114 @@
+# Frozen client architecture — WebAuth 1.13.3
+
+This architecture is frozen at v3. Implementation begins against it. Change control: new findings go into `DEFECT-REGISTER.md`; only a finding that fundamentally invalidates this design reopens the architecture.
+
+## Core principle
+
+Persistence, synchronisation, recovery and delivery are one consistency problem. The system distinguishes:
+
+1. an operation **failed definitively**;
+2. an operation **succeeded definitively**;
+3. the application **cannot determine** whether it succeeded (`RECONCILIATION_REQUIRED` / `DELIVERY_UNKNOWN` / unresolved deletion `CONFLICT`/unknown).
+
+That distinction is explicit in the database, backend contract, Android client state and UI.
+
+## Components
+
+### VaultRepository (application-scoped singleton)
+
+Owns the Room database, cache/transaction coordination, vault/account scope binding, operation journal, reconciliation runner and repository read/write APIs. Activities/fragments never open the cache or mutate persistent item/sync state directly.
+
+Responsibilities:
+
+- open/migrate Room; hold old SharedPreferences cache until migration verified;
+- serialised revision/mutex for cache/database access across the whole process;
+- bind operations to vault/account identity, key fingerprint and epoch;
+- expose flows/results for items, deletions, signing operations, delivery state and sync metadata;
+- load eligible local items independently of network and quarantine only affected items;
+- run asynchronous reconciliation for unresolved operations when connectivity returns;
+- monotonic state transitions; reject out-of-order regressions.
+
+### Room transactional store (encrypted sensitive fields)
+
+Database `webauth_consistency.db` (versioned, explicit migrations). Minimal tables/entities:
+
+- `vault_items`: item id, type, encrypted payload, version, format, live version, account/vault scope.
+- `deletion_operations`: operation_id (PK), item_id, base_version, vault/account scope, payload_hash, state (`INTENT`, `SUBMITTED`, `CONFIRMED`, `RECONCILIATION_REQUIRED`, `REJECTED`, `CONFLICT`, `CANCELLED`, `RECONCILED`), server version/tombstone id, reason code/message, created/updated timestamps.
+- `signing_operations`: operation_id (PK), payload_hash, document digest, photo digest, document metadata, vault/account scope, signing state (`PREPARED`, `PROCESSING`, `SIGNED`, `FAILED`, `RECONCILIATION_REQUIRED`), delivery_id, delivery state (`NOT_REQUESTED`, `QUEUED`, `SENDING`, `ACCEPTED`, `DELIVERY_UNKNOWN`, `FAILED`), staged file reference, result ids/hash/url, error/reason, timestamps.
+- `delivery_attempts` or delivery fields: stable delivery_id, provider message id, attempt count, last attempt, state/reason.
+- `sync_metadata`: account/vault scope, epoch, known ids, high-water markers, last sync markers, migration markers.
+- `document_publications`: document id, authoritative revision, content digest, local filename, published timestamp.
+
+All transactions that modify dependent records run in a single Room `withTransaction` (item removal + deletion state + version metadata; signing state + delivery record; publication revision + metadata).
+
+### State machines (monotonic)
+
+- Deletion: see `06-BACKEND-CONTRACTS.md` §2.1; terminal `RECONCILED` after agreement; `REJECTED`/`CONFLICT` restore authoritative item.
+- Signing: `PREPARED` -> `PROCESSING`/`RECONCILIATION_REQUIRED` -> `SIGNED`/`FAILED`; `SIGNED` is terminal for signing.
+- Delivery: `NOT_REQUESTED` -> `QUEUED` -> `SENDING` -> `ACCEPTED`/`DELIVERY_UNKNOWN`/`FAILED`; `DELIVERY_UNKNOWN` resolves to `ACCEPTED` or `FAILED` after reconciliation; never feeds back to signing state.
+- Reject any incoming state older than current monotonic state; terminal sign/delivery states never regress (P2-16).
+
+### Operation payload binding
+
+A pure `OperationPayload` encoder computes canonical fields and SHA-256 covering account/vault, type, object id, content digest, parameters and base version. Client stores it with operation ID; server enforces same binding. Same ID + same payload = idempotent retry; same ID + different payload = `409 operation_payload_mismatch`, original untouched (P1-18).
+
+### Network/transport layer
+
+Single response reader/classifier for JSON, raw and file downloads:
+
+- hard byte limit on success and error bodies;
+- `TooLargeException` -> response-too-large/invalid response, never network;
+- classify timeout/disconnect, HTTP status/machine code, malformed/oversized JSON;
+- typed outcomes consumed by repository/UI.
+
+`VaultApi` endpoints accept/return operation IDs, payload hashes, states, revisions and status query; contract-faithful fake transport used in tests.
+
+### File publication (AtomicFiles)
+
+- Unique temp file in destination directory, bounded stream copy, flush + `FileDescriptor.sync()`, validation.
+- Revision/digest check before publication; older revision rejected/discarded.
+- Atomic move (`ATOMIC_MOVE` + `REPLACE_EXISTING`); if atomic replacement cannot be guaranteed/fails, preserve existing destination and report failure. Never delete-then-copy.
+- Concurrent publications serialised per destination and guarded by revision; final file always complete valid newest revision (P1-14, P1-22).
+- Active staged files referenced by persisted operations are never removed by age/clock cleanup; cleanup only unowned stale temps and must tolerate clock moving forward/backwards (P2-08, P2-10, P2-15).
+
+### Signing coordinator and delivery UI
+
+- Requires readable non-empty selfie; persists `PREPARED` operation/payload/staged files before submit.
+- Post-submit uncertainty -> `RECONCILIATION_REQUIRED` + status query; never blind retry.
+- Email/delivery handled independently; `SIGNED` remains; delivery `DELIVERY_UNKNOWN` shown as uncertain with reconciliation, not as success or definitive failure; retry delivery does not re-sign.
+- Process death/recreation/upgrade resume via repository state; corrupt journal fails closed and quarantines evidence.
+
+### Startup and reconciliation
+
+- Load eligible local records immediately, regardless of connectivity.
+- Mark unresolved operations; quarantine only affected items.
+- Reconcile asynchronously on connectivity/startup/resume; idempotent/repeatable if repeatedly killed.
+- No indefinite loading screen; offline flight mode keeps unaffected vault usable.
+
+### UI error taxonomy
+
+Distinct user states for: network unavailable (offline banner), authentication expired (reauth/lock), access denied, server error, invalid/oversized response, cache/transaction corruption, pending reconciliation, delivery unknown, deletion rejected/conflict/cancelled. Consistency warnings take precedence over generic offline text; cancellation propagates.
+
+## Migration plan
+
+1. Create Room database and migration marker; keep existing `VaultCache`/`VaultPrefs` data untouched.
+2. Import legacy cache items/versions into Room inside a transaction; mark legacy adapter read-through only if needed while migration incomplete.
+3. Verify record counts/decryption; commit `migration_verified` marker transactionally.
+4. New writes/reads use Room; old cache becomes backup/read-only; cleanup of old store is separate, retryable, and if cleanup fails the new DB remains authoritative (P2-14).
+5. Kill during migration leaves old store intact; next start completes idempotently or continues legacy path (P1-12).
+6. Existing review/verification flows that cannot yet use Room remain on legacy path only behind repository adapter, tracked in `DEFECT-REGISTER.md`.
+
+## Modules/files (target)
+
+- `data/db/` — Room database, entities, DAOs, migrations.
+- `domain/consistency/` — operation payload hashing, state machines, deletion outcomes, delivery states, error taxonomy, revision policy.
+- `data/repository/` — `VaultRepository`, deletion journal coordinator, signing coordinator, sync controller, publication coordinator.
+- `io/AtomicFiles` — temp/fsync/atomic replacement.
+- `net/` — centralized response reader/classifier and contract endpoints.
+- UI controllers/ViewModels — thin Activities/Fragments, dialogs restored by operation/result state.
+
+## Change control
+
+- No new features in 1.13.3.
+- New findings -> `DEFECT-REGISTER.md` with ID, severity, evidence, owner, target release.
+- Reopen architecture only if a finding invalidates the transactional operation model, separate signing/delivery states, payload binding, atomic revision publication, or offline-safe reconciliation.

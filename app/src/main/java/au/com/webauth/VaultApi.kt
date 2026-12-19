@@ -2,6 +2,9 @@ package au.com.webauth
 
 import org.json.JSONArray
 import org.json.JSONObject
+import au.com.webauth.consistency.SigningInputPolicy
+import au.com.webauth.io.AtomicFiles
+import au.com.webauth.io.AtomicReplaceUnavailableException
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -517,18 +520,16 @@ object VaultApi {
         documentFile: File,
         title: String,
         location: String,
-        selfieFile: File?,
+        selfieFile: File,
         tempDirectory: File,
     ): JSONObject {
         require(documentFile.isFile) { "The selected document is no longer available." }
         if (documentFile.length() > BoundedIo.MAX_DOCUMENT_BYTES) {
             throw BoundedIo.TooLargeException(BoundedIo.MAX_DOCUMENT_BYTES)
         }
-        if (selfieFile != null) {
-            require(selfieFile.isFile) { "The signing photo is no longer available." }
-            if (selfieFile.length() > BoundedIo.MAX_PHOTO_BYTES) {
-                throw BoundedIo.TooLargeException(BoundedIo.MAX_PHOTO_BYTES)
-            }
+        SigningInputPolicy.requireSelfie(selfieFile)
+        if (selfieFile.length() > BoundedIo.MAX_PHOTO_BYTES) {
+            throw BoundedIo.TooLargeException(BoundedIo.MAX_PHOTO_BYTES)
         }
         val boundary = "----WebAuth" + VaultCrypto.b64(VaultCrypto.randomBytes(12)).replace("=", "")
         // Stream the multipart body through a temporary file in fixed-size
@@ -540,12 +541,10 @@ object VaultApi {
                 out, boundary, "file", filename, mimeType,
                 documentFile, BoundedIo.MAX_DOCUMENT_BYTES,
             )
-            if (selfieFile != null) {
-                MultipartBody.writeFilePart(
-                    out, boundary, "selfie", "signing-photo.jpg", "image/jpeg",
-                    selfieFile, BoundedIo.MAX_PHOTO_BYTES,
-                )
-            }
+            MultipartBody.writeFilePart(
+                out, boundary, "selfie", "signing-photo.jpg", "image/jpeg",
+                selfieFile, BoundedIo.MAX_PHOTO_BYTES,
+            )
             MultipartBody.writeClosing(out, boundary)
         }
         try {
@@ -1015,7 +1014,11 @@ object VaultApi {
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.use { input ->
-                String(BoundedIo.readBytes(input, BoundedIo.MAX_JSON_BYTES), StandardCharsets.UTF_8)
+                try {
+                    String(BoundedIo.readBytes(input, BoundedIo.MAX_JSON_BYTES), StandardCharsets.UTF_8)
+                } catch (_: BoundedIo.TooLargeException) {
+                    throw VaultApiException(code, "The server response was larger than the allowed limit.")
+                }
             }.orEmpty()
             val json = if (text.isBlank()) JSONObject() else runCatching { JSONObject(text) }.getOrNull()
             if (json == null) {
@@ -1032,6 +1035,8 @@ object VaultApi {
             return json
         } catch (exc: VaultApiException) {
             throw exc
+        } catch (exc: BoundedIo.TooLargeException) {
+            throw VaultApiException(413, "The server response was larger than the allowed limit.")
         } catch (exc: IOException) {
             throw VaultNetworkException()
         } finally {
@@ -1150,15 +1155,21 @@ object VaultApi {
                 val input = connection.inputStream
                 input.use {
                     try {
-                        BoundedIo.copyToFile(it, target, maxBytes)
+                        AtomicFiles.replaceFromInput(it, target, maxBytes)
                     } catch (_: BoundedIo.TooLargeException) {
                         throw VaultApiException(code, "The download was larger than the allowed limit.")
+                    } catch (exc: AtomicReplaceUnavailableException) {
+                        throw VaultApiException(code, exc.message ?: "Could not safely replace the existing document; the previous copy was preserved.")
                     }
                 }
                 return target
             }
             val error = connection.errorStream?.use {
-                BoundedIo.readBytes(it, BoundedIo.MAX_JSON_BYTES)
+                try {
+                    BoundedIo.readBytes(it, BoundedIo.MAX_JSON_BYTES)
+                } catch (_: BoundedIo.TooLargeException) {
+                    throw VaultApiException(code, "The server error response was larger than the allowed limit.")
+                }
             } ?: ByteArray(0)
             val detail = runCatching {
                 JSONObject(String(error, StandardCharsets.UTF_8)).opt("detail")
@@ -1166,6 +1177,8 @@ object VaultApi {
             throw VaultApiException(code, httpErrorMessage(code, detail))
         } catch (exc: VaultApiException) {
             throw exc
+        } catch (exc: BoundedIo.TooLargeException) {
+            throw VaultApiException(413, "The server response was larger than the allowed limit.")
         } catch (exc: IOException) {
             throw VaultNetworkException()
         } finally {

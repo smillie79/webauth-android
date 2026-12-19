@@ -19,4 +19,4 @@ The public vulnerability disclosure policy explains scope, safe harbour and out-
 
 ## Supported versions
 
-The current Google Play production release is **1.13.1 (62)**. The `main` branch source is **1.13.2 (63)**, prepared for the next release; 1.13.2 will replace 1.13.1 on Google Play after rollout. Older builds are unsupported; the website's direct 1.9.3 APK is a legacy reference build and is blocked by the live vault API.
+The current Google Play production release is **1.13.1 (62)**. The `release/1.13.3` development branch targets **1.13.3 (64)** (consistency and recovery, unreleased); `main` remains 1.13.2 (63), also unreleased. Older builds are unsupported; the website's direct 1.9.3 APK is a legacy reference build and is blocked by the live vault API.

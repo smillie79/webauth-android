@@ -1,0 +1,74 @@
+package au.com.webauth.data
+
+import androidx.room.Dao
+import androidx.room.Query
+import androidx.room.Upsert
+
+@Dao
+interface VaultItemDao {
+    @Query("SELECT * FROM vault_items WHERE account_id = :accountId AND vault_id = :vaultId ORDER BY item_id")
+    suspend fun forScope(accountId: String, vaultId: String): List<VaultItemEntity>
+
+    @Query("SELECT * FROM vault_items WHERE account_id = :accountId AND vault_id = :vaultId AND item_id = :itemId")
+    suspend fun find(accountId: String, vaultId: String, itemId: String): VaultItemEntity?
+
+    @Upsert
+    suspend fun upsert(item: VaultItemEntity)
+
+    @Query("DELETE FROM vault_items WHERE account_id = :accountId AND vault_id = :vaultId AND item_id = :itemId")
+    suspend fun delete(accountId: String, vaultId: String, itemId: String): Int
+
+    @Query("DELETE FROM vault_items WHERE account_id = :accountId AND vault_id = :vaultId")
+    suspend fun clearScope(accountId: String, vaultId: String)
+}
+
+@Dao
+interface DeletionOperationDao {
+    @Query("SELECT * FROM deletion_operations WHERE operation_id = :operationId")
+    suspend fun find(operationId: String): DeletionOperationEntity?
+
+    @Query("SELECT * FROM deletion_operations WHERE account_id = :accountId AND vault_id = :vaultId ORDER BY created_at")
+    suspend fun forScope(accountId: String, vaultId: String): List<DeletionOperationEntity>
+
+    @Upsert
+    suspend fun upsert(operation: DeletionOperationEntity)
+
+    @Query("DELETE FROM deletion_operations WHERE operation_id = :operationId")
+    suspend fun delete(operationId: String)
+}
+
+@Dao
+interface SigningOperationDao {
+    @Query("SELECT * FROM signing_operations WHERE operation_id = :operationId")
+    suspend fun find(operationId: String): SigningOperationEntity?
+
+    @Query("SELECT * FROM signing_operations WHERE account_id = :accountId AND vault_id = :vaultId ORDER BY created_at")
+    suspend fun forScope(accountId: String, vaultId: String): List<SigningOperationEntity>
+
+    @Upsert
+    suspend fun upsert(operation: SigningOperationEntity)
+}
+
+@Dao
+interface DocumentPublicationDao {
+    @Query("SELECT * FROM document_publications WHERE account_id = :accountId AND vault_id = :vaultId AND document_id = :documentId")
+    suspend fun find(accountId: String, vaultId: String, documentId: String): DocumentPublicationEntity?
+
+    @Query("SELECT * FROM document_publications WHERE account_id = :accountId AND vault_id = :vaultId ORDER BY document_id")
+    suspend fun forScope(accountId: String, vaultId: String): List<DocumentPublicationEntity>
+
+    @Upsert
+    suspend fun upsert(publication: DocumentPublicationEntity)
+}
+
+@Dao
+interface SyncMetadataDao {
+    @Query("SELECT * FROM sync_metadata WHERE account_id = :accountId AND vault_id = :vaultId AND metadata_key = :key")
+    suspend fun find(accountId: String, vaultId: String, key: String): SyncMetadataEntity?
+
+    @Upsert
+    suspend fun upsert(entry: SyncMetadataEntity)
+
+    @Query("DELETE FROM sync_metadata WHERE account_id = :accountId AND vault_id = :vaultId AND metadata_key = :key")
+    suspend fun delete(accountId: String, vaultId: String, key: String)
+}

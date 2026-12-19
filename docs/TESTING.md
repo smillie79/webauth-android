@@ -16,9 +16,9 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-19)
 
-- **65 JVM unit tests** pass.
-- **9 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **Measured combined coverage:** 12.2% line, 11.3% branch, 13.2% instruction, 17.7% method (JaCoCo, unit + instrumentation). This is low and is published so it can be tracked rather than hidden; no coverage threshold is enforced yet.
+- **80 JVM unit tests** pass.
+- **20 Android instrumentation tests** pass on an Android 14 API 34 emulator.
+- **Measured combined coverage:** 22.7% line, 17.1% branch, 22.4% instruction, 31.1% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet.
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
 
@@ -34,6 +34,7 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 - Document file name sanitisation and traversal rejection.
 - `DocumentsActivity` recreation, pending upload state restoration and absence of the device token from saved activity state (instrumentation).
 - Push token registration deduplication and vault deletion cache policy.
+- 1.13.3 foundation: canonical operation payload binding, deletion state machine and Room transactions (intent/confirm/reject/reconcile/quarantine), separate monotonic signing/delivery states including DELIVERY_UNKNOWN, document revision publication guard, AtomicFiles interrupted/concurrent replacement and clock-jump cleanup, mandatory signing selfie policy, transport error classification for oversized success/error responses.
 
 ## Known gaps (not yet adequate)
 
@@ -43,7 +44,8 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 - No instrumentation coverage for biometric prompt, camera/selfie capture, QR scanner or the full signing flow.
 - `VaultFragment` sync/decrypt/migration/deletion paths are not covered in instrumentation; most of `DocumentsActivity` UI and sharing flows are untested.
 - Broad exception handling remains in several legacy components and has not yet had a systematic failure-path audit.
-- `DocumentsActivity` remains large (~1,540 lines) even after extracting `DocumentFileStore`; further separation of upload, list, verification and sharing flows is required.
+- `DocumentsActivity` remains large (~1,540 lines) and most network/UI flows are not yet wired to `VaultRepository`; Room migration from existing cache/preferences, backend contract implementation/verification and most end-to-end P1 process-death tests remain open.
+- Coverage floors from the 1.13.3 specification (repository 90%, deletion journal 95%, atomic files 95%, signing coordinator 90%, error classification 95%, sync controller 90%, DocumentsActivity 60%, VaultFragment 70%, aggregate 35%) are not yet enforced.
 - No independent security audit; source publication is not an audit.
 - Client-side tests cannot establish server-side enforcement, rate limiting or operational security.
 

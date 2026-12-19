@@ -70,3 +70,8 @@ Outputs:
 ## Reproducibility note
 
 Android Gradle builds are not guaranteed to be bit-for-bit reproducible across different JDK, Android SDK or build-tool versions. Treat matching signing-certificate fingerprints, version code, source commit and published checksums as the practical provenance checks. Full reproducible-build support is not claimed.
+
+
+## 1.13.3 development branch note
+
+The `release/1.13.3` branch contains in-progress 1.13.3 (versionCode 64) work against the frozen consistency architecture. No 1.13.3 artefact is released or published; 1.13.2 build 63 remains unreleased and no new build should reuse build 63. Final 1.13.3 provenance will record the exact tagged commit, schema/migration version, backend contract version and artefact hashes after all release gates pass.

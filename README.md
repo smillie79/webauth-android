@@ -17,9 +17,9 @@
 
 ---
 
-**Version:** 1.13.2 (versionCode 63) — reliability update prepared for rollout · **Package:** `au.com.webauth` · **Platform:** Android 8.0+ (minSdk 26) · **Licence:** MIT
+**Version:** 1.13.3 (versionCode 64) — consistency and recovery development branch (unreleased) · **Package:** `au.com.webauth` · **Platform:** Android 8.0+ (minSdk 26) · **Licence:** MIT
 
-This repository is the public source for the White Rabbit WebAuth Android client. Google Play production is **1.13.1 (62)** until the 1.13.2 rollout completes. The vault, document-authentication and portal servers remain closed source, as do the production signing key and Play credentials.
+This repository is the public source for the White Rabbit WebAuth Android client. Google Play production and `webauth.com.au/source/` remain **1.13.1 (62)**; 1.13.2 and 1.13.3 are unreleased. The vault, document-authentication and portal servers remain closed source, as do the production signing key and Play credentials.
 
 ## Screenshots
 
@@ -38,6 +38,15 @@ This repository is the public source for the White Rabbit WebAuth Android client
 - **Device management** — per-device 8-character linking codes and browser sign-in approval.
 - **Documents** — document authentication, secure document actions and QR shares (Privileged legal and Anonymous registers).
 - **Operations and recovery** — service status checks, recovery kit and security settings.
+
+## 1.13.3 consistency foundation (development, not released)
+
+- Room transactional store and `VaultRepository` for encrypted item records, deletion operations, signing/delivery states, document publication revisions and sync metadata.
+- Operation payload binding (identical retry vs typed payload conflict); deletion intent-before-submit, transactional confirmation, rejection-restoration and reconciliation; separate monotonic signing and delivery states including `DELIVERY_UNKNOWN`; revision-guarded document publication.
+- `AtomicFiles` atomic replacement with no copy/delete fallback; mandatory signing selfie; transport error classification for oversized success/error responses.
+- 80 JVM unit tests and 20 Android instrumentation tests; combined coverage 22.7% line / 17.1% branch. Flow wiring, server contracts, migration and end-to-end P1 tests are still open.
+
+See [CHANGELOG.md](CHANGELOG.md), [docs/CONSISTENCY_ARCHITECTURE.md](docs/CONSISTENCY_ARCHITECTURE.md), [docs/BACKEND_CONTRACTS.md](docs/BACKEND_CONTRACTS.md) and [docs/TESTING.md](docs/TESTING.md).
 
 ## Reliability update in 1.13.2
 
@@ -60,12 +69,12 @@ The server is the enforcement point for authentication, authorisation, rate limi
 ## What this repository contains
 
 - The native Android client: `app/src/main/`
-- JVM unit tests: `app/src/test/` (65 unit tests)
-- Android instrumentation tests: `app/src/androidTest/` (9 tests)
+- JVM unit tests: `app/src/test/` (80 unit tests)
+- Android instrumentation tests: `app/src/androidTest/` (20 tests)
 - Gradle build configuration, wrapper and ProGuard rules
 - `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` and `.gitignore`
 - Public brand image and screenshots under `docs/`
-- [Architecture overview](docs/ARCHITECTURE.md), [threat model summary](docs/THREAT_MODEL.md), [testing and known gaps](docs/TESTING.md) and [release provenance](docs/RELEASE_PROVENANCE.md)
+- [Architecture overview](docs/ARCHITECTURE.md), [consistency architecture](docs/CONSISTENCY_ARCHITECTURE.md), [backend contracts](docs/BACKEND_CONTRACTS.md), [threat model summary](docs/THREAT_MODEL.md), [testing and known gaps](docs/TESTING.md) and [release provenance](docs/RELEASE_PROVENANCE.md)
 - GitHub Actions CI (`.github/workflows/android-unit-tests.yml`): unit tests, lint and coverage; API 34 emulator instrumentation job
 
 ## What it does not contain

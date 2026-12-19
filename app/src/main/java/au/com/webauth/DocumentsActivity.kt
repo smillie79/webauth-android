@@ -27,6 +27,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import au.com.webauth.consistency.SigningInputPolicy
 import au.com.webauth.ui.Palette
 import au.com.webauth.ui.card
 import au.com.webauth.ui.contentColumn
@@ -1146,6 +1147,7 @@ class DocumentsActivity : AppCompatActivity() {
                     val selfieFile = File(selfiePath)
                     val tempDir = fileStore.pendingDirectory()
                     try {
+                        SigningInputPolicy.requireSelfie(selfieFile)
                         VaultApi.signDocument(
                             authToken,
                             pending.name,
@@ -1153,7 +1155,7 @@ class DocumentsActivity : AppCompatActivity() {
                             docFile,
                             pending.name,
                             "",
-                            selfieFile.takeIf { it.isFile },
+                            selfieFile,
                             tempDir,
                         )
                     } finally {
