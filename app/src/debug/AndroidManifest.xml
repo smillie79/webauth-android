@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug builds only. D-23: a service that runs in its own OS process so the
+  instrumentation tests can kill a real process in the middle of a real Room
+  transaction. Never part of a release build.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <service
+            android:name="au.com.webauth.debug.CrashVictimService"
+            android:exported="false"
+            android:process=":crashvictim" />
+    </application>
+</manifest>
