@@ -41,14 +41,15 @@ This repository is the public source for the White Rabbit WebAuth Android client
 
 ## Reliability update in 1.13.2
 
-- Document and photograph I/O moved off the UI thread with bounded streaming limits (30 MB upload, 10 MB photo, 50 MB raw response, 4 MB JSON).
-- Confirmed vault deletions update the encrypted cache immediately and cancel in-flight sync, so an offline refresh cannot resurrect a deleted entry.
-- Pending signing uploads, biometric/selfie stage and QR scan state survive activity recreation; staged temp files are scoped and cleaned up.
+- Document and photograph I/O moved off the UI thread with bounded streaming limits (30 MB upload, 10 MB photo, 50 MB raw response, 4 MB JSON); uploads use `MultipartBody` temp files and downloads stream directly to disk.
+- Confirmed vault deletions are serialised through `VaultCacheWriteGate`, update the encrypted cache immediately and reject stale writes from cancelled syncs.
+- Unreadable local vault cache entries now raise `VaultCacheException` and are surfaced in the UI instead of looking like an empty vault.
+- Pending signing uploads, biometric/selfie stage and QR scan state survive activity recreation; the device token is not written to saved activity state; staged temp files are scoped and cleaned up.
 - Push token registration is deduplicated and tracks successful registration per device.
-- Vault cache load/save/migration runs on `Dispatchers.IO` with session generation checks.
-- 53 JVM unit tests pass (14 added for bounded I/O, deletion cache and push policy).
+- 65 JVM unit tests and 9 Android instrumentation tests pass. Measured combined coverage is **11.8% line** — a low baseline, not a quality claim; see [docs/TESTING.md](docs/TESTING.md) for what is covered and the known gaps.
+- `DocumentsActivity` file handling was extracted into `DocumentFileStore`; the activity remains large and further refactoring is still required.
 
-See [CHANGELOG.md](CHANGELOG.md) for the full list.
+See [CHANGELOG.md](CHANGELOG.md) for the full list and [docs/TESTING.md](docs/TESTING.md) for the testing limits.
 
 ## Security model
 
@@ -59,12 +60,13 @@ The server is the enforcement point for authentication, authorisation, rate limi
 ## What this repository contains
 
 - The native Android client: `app/src/main/`
-- JVM unit tests: `app/src/test/` (53 unit tests)
+- JVM unit tests: `app/src/test/` (65 unit tests)
+- Android instrumentation tests: `app/src/androidTest/` (9 tests)
 - Gradle build configuration, wrapper and ProGuard rules
 - `README.md`, `CHANGELOG.md`, `SECURITY.md`, `LICENSE` and `.gitignore`
 - Public brand image and screenshots under `docs/`
-- [Architecture overview](docs/ARCHITECTURE.md), [threat model summary](docs/THREAT_MODEL.md) and [release provenance](docs/RELEASE_PROVENANCE.md)
-- GitHub Actions unit-test/debug-build workflow (`.github/workflows/android-unit-tests.yml`)
+- [Architecture overview](docs/ARCHITECTURE.md), [threat model summary](docs/THREAT_MODEL.md), [testing and known gaps](docs/TESTING.md) and [release provenance](docs/RELEASE_PROVENANCE.md)
+- GitHub Actions CI (`.github/workflows/android-unit-tests.yml`): unit tests, lint and coverage; API 34 emulator instrumentation job
 
 ## What it does not contain
 
@@ -76,7 +78,11 @@ Requirements: JDK 17, Android SDK with platform/build-tools 36, and the included
 
 ```bash
 ./gradlew testDebugUnitTest
+./gradlew lintDebug
+./gradlew jacocoTestReport
 ./gradlew assembleDebug
+# With an Android device/emulator running:
+./gradlew connectedDebugAndroidTest
 ```
 
 A release build requires a signing key supplied separately by White Rabbit Australia. Do not put signing material in this repository.
@@ -87,8 +93,8 @@ A release build requires a signing key supplied separately by White Rabbit Austr
 - Published website archive (1.13.1 until the 1.13.2 rollout): `webauth-source-1.13.1.zip` (SHA-256 `eb5f5fdd72e1abe8a4b866f9d8d4361e74c5f651281eb9abcc181bbdfc25bd47`)
 - Google Play carries the current production app; `main` here is 1.13.2 source prepared for rollout. The website's direct APK is the legacy 1.9.3 reference build.
 - Locally prepared and signed 1.13.2 artefacts (hashes and verification steps in [docs/RELEASE_PROVENANCE.md](docs/RELEASE_PROVENANCE.md)):
-  - `webauth-1.13.2.apk` — `3b0b5e6dfcc671014aadf290e49ec90f5176a607b0318aa94d32cc665d5ea70c`
-  - `webauth-1.13.2.aab` — `b23dbcfb4b95850df31188c424ac474a2af9471a09766f6aaf18c8a2b52d0df5`
+  - `webauth-1.13.2.apk` — `dec53fa31bebfe1b8a7a2548de75b824d2653f67b8b9072818a5891cbae29f9b`
+  - `webauth-1.13.2.aab` — `a9656880eec2e6986ad9e1b97d79e6e9194c35451628e53c8843dba2fda0e5f8`
 - The Play Store signing certificate SHA-256 is `C69D59C3C382BFC0E9EBCF0C78B06872F0502CD3E20AADAB127079EC1F51321E`, matching the 1.13.2 verification build.
 - GitHub releases start with the `v1.13.1` tag for the initial public source snapshot.
 

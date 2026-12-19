@@ -22,11 +22,11 @@ This is a public summary for the Android client source. It is not a certificatio
 | Threat | Client-side mitigation |
 |---|---|
 | Offline brute force of a stolen device cache | Argon2id-derived wrapped vault key; Keystore-held outer key; v2 inner cache layer; no weak legacy-only cache fallback. |
-| Stale or rolled-back vault data | Version high-water markers, encrypted tombstone verification and generation checks; confirmed deletes update the encrypted cache immediately and cancel in-flight sync. |
+| Stale or rolled-back vault data | Version high-water markers, encrypted tombstone verification and generation checks; confirmed deletes update the encrypted cache immediately, invalidate stale writers and serialise cache writes through `VaultCacheWriteGate`. Unreadable cache entries raise `VaultCacheException` rather than masquerading as an empty vault. |
 | Locked session used by pending async work | `VaultSession.generation` invalidates pending operations after lock; keys are zeroed and listeners navigate away. |
-| Malicious/oversized content providers or server responses | Bounded streaming reads (`BoundedIo`): 30 MB document upload, 10 MB photo, 4 MB JSON, 50 MB raw response; all document/photo file I/O runs off the UI thread. |
+| Malicious/oversized content providers or server responses | Bounded streaming reads (`BoundedIo`): 30 MB document upload, 10 MB photo, 4 MB JSON, 50 MB raw download; uploads build multipart bodies in temp files (`MultipartBody`) and downloads stream to files, so large payloads are not held in byte arrays. All document/photo file I/O runs off the UI thread. |
 | Path traversal through server-supplied names | Downloaded file names are built only from sanitised document ids/tokens and checked against the canonical cache directory. |
-| Pending signing/QR state loss during recreation | Pending upload metadata/stage, QR mode, last document and camera action are saved in instance state; temp upload files are scoped to app cache and cleaned up. |
+| Pending signing/QR state loss during recreation | Pending upload metadata/stage, QR mode, last document and camera action are saved in instance state; the device token is never written to saved state; temp upload files are scoped to app cache and cleaned up. Configuration-change recreation is instrumented; process-death restoration remains a known gap. |
 | Duplicate or spurious push registration | Token registration is deduplicated by persisted last-successful token and in-flight token guard. |
 | Screen/overlay capture on sensitive screens | Secure-screen flag is applied to vault/document activities; sensitive clipboard copies clear automatically. |
 | Lost device / lost key | Recovery kit flow; biometric re-enable; account/device revocation and rotation handled by the service. |

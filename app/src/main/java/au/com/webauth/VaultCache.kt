@@ -21,6 +21,9 @@ import javax.crypto.spec.SecretKeySpec
  * enough to read the cache. Legacy v1 (Keystore-only) entries remain readable once, then
  * are replaced by the next save.
  */
+class VaultCacheException(message: String, cause: Throwable? = null) :
+    Exception(message, cause)
+
 class VaultCache(context: Context) {
     private val prefs = context.getSharedPreferences("webauth_vault_cache", Context.MODE_PRIVATE)
 
@@ -56,10 +59,10 @@ class VaultCache(context: Context) {
         // write weaker cache entries.
         if (vaultKey == null) return emptyList()
         val raw = prefs.getString(KEY_CACHE, null) ?: return emptyList()
-        return try {
+        val (legacy, items) = try {
             val outer = decryptOuter(raw)
-            val legacy = !outer.startsWith("v2:")
-            val json = if (legacy) {
+            val isLegacy = !outer.startsWith("v2:")
+            val json = if (isLegacy) {
                 outer
             } else {
                 val cacheKey = VaultCrypto.deriveCacheKey(vaultKey)
@@ -70,7 +73,7 @@ class VaultCache(context: Context) {
                 }
             }
             val array = JSONArray(json)
-            val items = (0 until array.length()).map { index ->
+            isLegacy to (0 until array.length()).map { index ->
                 val obj = array.getJSONObject(index)
                 VaultItem(
                     id = obj.getString("id"),
@@ -84,12 +87,16 @@ class VaultCache(context: Context) {
                     folder = obj.optString("folder", "Firm"),
                 )
             }
-            // Migrate a legacy cache entry immediately after a successful unlock.
-            if (legacy) save(items, vaultKey)
-            items
-        } catch (_: Exception) {
-            emptyList()
+        } catch (exc: Exception) {
+            throw VaultCacheException(
+                "The saved local vault cache could not be read. Your items are safe on the server; sync will rebuild it.",
+                exc,
+            )
         }
+        // Migrate legacy entries after a successful read. A migration write
+        // failure must not discard the items that decrypted successfully.
+        if (legacy) runCatching { save(items, vaultKey) }
+        return items
     }
 
     fun clear() {

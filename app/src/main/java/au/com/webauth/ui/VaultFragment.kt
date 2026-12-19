@@ -39,6 +39,8 @@ import au.com.webauth.VaultApiException
 import au.com.webauth.VaultCachePolicy
 import au.com.webauth.VaultNetworkException
 import au.com.webauth.VaultCache
+import au.com.webauth.VaultCacheException
+import au.com.webauth.VaultCacheWriteGate
 import au.com.webauth.VaultCrypto
 import au.com.webauth.VaultItem
 import au.com.webauth.VaultPrefs
@@ -46,6 +48,7 @@ import au.com.webauth.VaultSession
 import au.com.webauth.VaultSyncPolicy
 import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,6 +63,7 @@ class VaultFragment : Fragment() {
     private var accountConfig: KdfConfig? = null
     private var allItems: List<VaultItem> = emptyList()
     private var syncJob: Job? = null
+    private val cacheGate = VaultCacheWriteGate()
     private var adapter: VaultItemAdapter? = null
     private var searchField: EditText? = null
     private var emptyView: TextView? = null
@@ -675,6 +679,7 @@ class VaultFragment : Fragment() {
     }
 
     private fun lockVault() {
+        cacheGate.invalidate()
         syncJob?.cancel()
         syncJob = null
         allItems = emptyList()
@@ -689,17 +694,35 @@ class VaultFragment : Fragment() {
         val key = operation.vaultKey
         val generation = operation.generation
         syncJob?.cancel()
+        val cacheRevision = cacheGate.invalidate()
         syncJob = viewLifecycleOwner.lifecycleScope.launch {
+            var cacheProblem: String? = null
+            fun isStale(): Boolean =
+                !isAdded ||
+                    !VaultSession.isCurrent(generation) ||
+                    cacheGate.currentRevision() != cacheRevision
             try {
                 if (allItems.isEmpty()) {
-                    val cached = withContext(Dispatchers.IO) { VaultCache(context).load(key) }
-                    if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
-                    if (allItems.isEmpty()) {
+                    val cached = try {
+                        withContext(Dispatchers.IO) {
+                            cacheGate.withRead { VaultCache(context).load(key) }
+                        }
+                    } catch (exc: VaultCacheException) {
+                        cacheProblem = exc.message ?: "The saved local vault cache could not be read."
+                        emptyList()
+                    }
+                    if (isStale()) return@launch
+                    if (allItems.isEmpty() && cached.isNotEmpty()) {
                         allItems = cached
                         filterItems()
                     }
+                    if (cacheProblem != null && allItems.isEmpty()) {
+                        statusView?.setTextColor(Palette.RED)
+                        statusView?.text = cacheProblem
+                    }
                 }
                 val remote = withContext(Dispatchers.IO) { VaultApi.listItems(token) }
+                if (isStale()) return@launch
                 var truncationIssue = false
                 var tombstoneIssue = false
                 val knownIds = prefs.knownItemIds()
@@ -739,6 +762,7 @@ class VaultFragment : Fragment() {
                         prefs.noteItemVersion(item.id, item.version)
                     }
                 }
+                if (isStale()) return@launch
                 if (truncationIssue || tombstoneIssue) {
                     // Keep the last known-good cache and surface the discrepancy.
                     statusView?.setTextColor(Palette.RED)
@@ -764,10 +788,6 @@ class VaultFragment : Fragment() {
                                 allowLegacyV1 = !prefs.itemFormatIsV2(item.id),
                             )
                             if (decryptedItem.format == 2) {
-                                // Remember that this item authenticated as v2 even
-                                // if this device never wrote it. Otherwise a later
-                                // v1 substitution would decrypt through the legacy
-                                // fallback and be migrated as the newest version.
                                 prefs.noteItemFormatV2(item.id)
                             }
                             prefs.noteItemVersion(item.id, item.version)
@@ -780,7 +800,7 @@ class VaultFragment : Fragment() {
                         }
                     }
                 }
-                if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
+                if (isStale()) return@launch
                 var migrated = 0
                 var migrationFailed = 0
                 // Never auto-migrate on a device with no floor: a fresh or
@@ -790,7 +810,9 @@ class VaultFragment : Fragment() {
                 val migratedItems = withContext(Dispatchers.IO) {
                     val result = ArrayList<VaultItem>(decrypted.size)
                     for (item in decrypted) {
-                        if (!VaultSession.isCurrent(generation)) break
+                        if (!VaultSession.isCurrent(generation) ||
+                            cacheGate.currentRevision() != cacheRevision
+                        ) break
                         if (prefs.itemFormatIsV2(item.id) || formats[item.id] == 2 || !canMigrate) {
                             result.add(item)
                             continue
@@ -813,7 +835,9 @@ class VaultFragment : Fragment() {
                                 item.version,
                                 operation.epoch,
                             )
-                            if (!VaultSession.isCurrent(generation)) break
+                            if (!VaultSession.isCurrent(generation) ||
+                                cacheGate.currentRevision() != cacheRevision
+                            ) break
                             prefs.noteItemVersion(item.id, newVersion)
                             prefs.noteItemLiveVersion(item.id, newVersion)
                             prefs.noteItemFormatV2(item.id)
@@ -828,42 +852,72 @@ class VaultFragment : Fragment() {
                     }
                     result
                 }
-                if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
+                if (isStale()) return@launch
                 // Items that failed verification fall back to their last
                 // known-good cached copy; one bad row no longer blocks the rest.
                 val visibleItems = if (badItemIds.isEmpty()) {
                     migratedItems
                 } else {
                     val byId = migratedItems.associateBy { it.id }.toMutableMap()
-                    val cachedItems = withContext(Dispatchers.IO) { VaultCache(context).load(key) }
+                    val cachedItems = withContext(Dispatchers.IO) {
+                        cacheGate.withRead { VaultCache(context).load(key) }
+                    }
                     for (item in cachedItems) {
                         if (item.id in badItemIds) byId[item.id] = item
                     }
                     byId.values.toList()
                 }
+                if (isStale()) return@launch
+                val cacheFailure: Exception? = withContext(Dispatchers.IO) {
+                    try {
+                        cacheGate.saveIfCurrent(
+                            expectedRevision = cacheRevision,
+                            stillValid = { VaultSession.isCurrent(generation) },
+                        ) {
+                            VaultCache(context).save(visibleItems, key)
+                        }
+                        null
+                    } catch (exc: Exception) {
+                        exc
+                    }
+                }
+                // A delete/refresh invalidated this sync while the cache save
+                // was queued or running; its newer cache write must win.
+                if (isStale()) return@launch
                 prefs.noteKnownItemIds(remoteLiveIds)
                 allItems = visibleItems
-                if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
-                withContext(Dispatchers.IO) {
-                    if (VaultSession.isCurrent(generation)) VaultCache(context).save(visibleItems, key)
-                }
-                if (!isAdded || !VaultSession.isCurrent(generation)) return@launch
                 filterItems()
-                statusView?.setTextColor(Palette.MUTED)
-                statusView?.text = "Synced · ${visibleItems.size} items" +
-                    if (migrated > 0) " · migrated $migrated legacy" else "" +
-                    if (migrationFailed > 0) " · $migrationFailed kept at v1" else "" +
-                    if (badItemIds.isNotEmpty()) " · ${badItemIds.size} not verified" else ""
+                val summary = buildString {
+                    append("Synced · ${visibleItems.size} items")
+                    if (migrated > 0) append(" · migrated $migrated legacy")
+                    if (migrationFailed > 0) append(" · $migrationFailed kept at v1")
+                    if (badItemIds.isNotEmpty()) append(" · ${badItemIds.size} not verified")
+                    if (cacheProblem != null) append(" · local cache rebuilt")
+                    if (cacheFailure != null) {
+                        append(" · local cache not saved")
+                        cacheFailure.message?.takeIf { it.isNotBlank() }?.let { append(": $it") }
+                    }
+                }
+                statusView?.setTextColor(if (cacheFailure != null) Palette.RED else Palette.MUTED)
+                statusView?.text = summary
+            } catch (exc: CancellationException) {
+                throw exc
             } catch (exc: Exception) {
-                if (!isAdded) return@launch
+                if (!isAdded || cacheGate.currentRevision() != cacheRevision) return@launch
                 if (exc is VaultApiException && exc.status == 409) {
                     VaultSession.lock()
                     return@launch
                 }
-                statusView?.text = if (allItems.isNotEmpty()) {
-                    "Offline · showing cached items"
+                if (allItems.isNotEmpty()) {
+                    statusView?.setTextColor(Palette.MUTED)
+                    statusView?.text = "Offline · showing cached items"
                 } else {
-                    exc.message ?: "Could not sync the vault."
+                    statusView?.setTextColor(Palette.RED)
+                    statusView?.text = if (cacheProblem != null) {
+                        "$cacheProblem The server could not be reached: ${exc.message ?: "network error"}"
+                    } else {
+                        exc.message ?: "Could not sync the vault."
+                    }
                 }
             }
         }
@@ -920,9 +974,11 @@ class VaultFragment : Fragment() {
         val appContext = requireContext().applicationContext
         viewLifecycleOwner.lifecycleScope.launch {
             try {
-                // Stop any in-flight sync from overwriting the cache with a stale list.
+                // Stop any in-flight sync and invalidate its cache writes before
+                // the server delete, so a stale write cannot resurrect the item.
                 syncJob?.cancel()
                 syncJob = null
+                cacheGate.invalidate()
                 val newVersion = withContext(Dispatchers.IO) {
                     check(VaultSession.isCurrent(operation.generation)) { "Vault locked." }
                     VaultApi.deleteItem(
@@ -939,27 +995,36 @@ class VaultFragment : Fragment() {
                 val remaining = VaultCachePolicy.withoutItem(allItems, item.id)
                 allItems = remaining
                 filterItems()
-                // Persist the confirmed delete immediately so a failed or offline
-                // refresh cannot resurrect the entry from the stale cache.
-                val cacheSaved = withContext(Dispatchers.IO) {
-                    if (!VaultSession.isCurrent(operation.generation)) {
-                        false
-                    } else {
-                        runCatching {
+                // Persist the confirmed delete immediately under the cache lock.
+                // saveNow invalidates older writers and waits for any in-flight
+                // cache write to finish before writing the new list.
+                val cacheOutcome = withContext(Dispatchers.IO) {
+                    try {
+                        val saved = cacheGate.saveNow(
+                            stillValid = { VaultSession.isCurrent(operation.generation) },
+                        ) {
                             VaultCache(appContext).save(remaining, operation.vaultKey)
-                            true
-                        }.getOrDefault(false)
+                        }
+                        if (saved) null else "Vault locked."
+                    } catch (exc: Exception) {
+                        exc.message ?: "Could not write the cache."
                     }
                 }
                 if (!isAdded || !VaultSession.isCurrent(operation.generation)) return@launch
-                if (!cacheSaved) {
+                if (cacheOutcome != null) {
                     statusView?.setTextColor(Palette.RED)
-                    statusView?.text = "Deleted on the server, but the local cache could not be updated."
+                    statusView?.text = "Deleted on the server, but the local cache could not be updated: $cacheOutcome"
                 }
                 refreshItems()
+            } catch (exc: CancellationException) {
+                throw exc
             } catch (exc: Exception) {
                 if (!isAdded) return@launch
-                android.widget.Toast.makeText(requireContext(), exc.message ?: "Delete failed", android.widget.Toast.LENGTH_LONG).show()
+                android.widget.Toast.makeText(
+                    requireContext(),
+                    exc.message ?: "Delete failed",
+                    android.widget.Toast.LENGTH_LONG,
+                ).show()
             }
         }
     }
@@ -1138,6 +1203,7 @@ class VaultFragment : Fragment() {
         ))
     }
     override fun onDestroyView() {
+        cacheGate.invalidate()
         syncJob?.cancel()
         syncJob = null
         super.onDestroyView()

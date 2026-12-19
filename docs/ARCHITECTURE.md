@@ -41,9 +41,9 @@ flowchart LR
 |---|---|---|
 | App shell | `MainActivity`, `ui/*Fragment`, `ui/UiKit` | Five-tab shell (Home, Vault, Devices, Services, More), lock timeout and navigation. |
 | Vault crypto | `VaultCrypto`, `BiometricVault`, `VaultSession`, `RecoveryKitActivity`, `VaultLockPolicy` | Local item encryption, key derivation and wrapping, biometric unlock, recovery kit, in-memory session and lock invalidation. |
-| Vault sync and cache | `ui/VaultFragment`, `VaultApi`, `VaultCache`, `VaultSyncPolicy`, `VaultCachePolicy` | Encrypted sync, rollback/tombstone checks, legacy migration, encrypted local cache and offline display. |
+| Vault sync and cache | `ui/VaultFragment`, `VaultApi`, `VaultCache`, `VaultCacheWriteGate`, `VaultSyncPolicy`, `VaultCachePolicy` | Encrypted sync, rollback/tombstone checks, legacy migration, serialized encrypted cache writes, corruption surfacing and offline display. |
 | Device identity | `DeviceSigner`, `ServiceIdentityStore`, `PairDeviceActivity`, `ApproveSignInActivity` | Per-device Android Keystore P-256 signing, 8-character link codes and sign-in approval. |
-| Documents | `DocumentsActivity`, `SelfieCaptureActivity`, `ShareQr`, `BoundedIo`, `VaultApi` | Document upload/sign flow, signing photo, verification, photo comparison, QR/email sharing and bounded file handling. |
+| Documents | `DocumentsActivity`, `DocumentFileStore`, `MultipartBody`, `SelfieCaptureActivity`, `ShareQr`, `BoundedIo`, `VaultApi` | Document upload/sign flow, signing photo, verification, photo comparison, QR/email sharing, bounded file handling and streaming multipart uploads. |
 | Push | `FcmService` | Firebase Cloud Messaging wake-up only; the data message carries a request id and the app fetches metadata over the authenticated API. |
 
 ## Key boundaries

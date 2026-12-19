@@ -3,7 +3,9 @@ package au.com.webauth
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -508,43 +510,57 @@ object VaultApi {
         return DocumentList(docs, identity)
     }
 
-    /** Strip CR/LF and quotes from a multipart field or filename. */
-    private fun multipartSafe(value: String): String =
-        value.replace("\r", "").replace("\n", "").replace("\"", "'")
-
     fun signDocument(
         token: String,
         filename: String,
         mimeType: String,
-        bytes: ByteArray,
+        documentFile: File,
         title: String,
         location: String,
-        selfie: ByteArray?,
+        selfieFile: File?,
+        tempDirectory: File,
     ): JSONObject {
+        require(documentFile.isFile) { "The selected document is no longer available." }
+        if (documentFile.length() > BoundedIo.MAX_DOCUMENT_BYTES) {
+            throw BoundedIo.TooLargeException(BoundedIo.MAX_DOCUMENT_BYTES)
+        }
+        if (selfieFile != null) {
+            require(selfieFile.isFile) { "The signing photo is no longer available." }
+            if (selfieFile.length() > BoundedIo.MAX_PHOTO_BYTES) {
+                throw BoundedIo.TooLargeException(BoundedIo.MAX_PHOTO_BYTES)
+            }
+        }
         val boundary = "----WebAuth" + VaultCrypto.b64(VaultCrypto.randomBytes(12)).replace("=", "")
-        val output = ByteArrayOutputStream()
-        fun field(name: String, value: String) {
-            output.write(("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n${multipartSafe(value)}\r\n")
-                .toByteArray(StandardCharsets.UTF_8))
+        // Stream the multipart body through a temporary file in fixed-size
+        // buffers. The document and selfie are never held in byte arrays.
+        val body = MultipartBody.write(tempDirectory, "sign-") { out ->
+            MultipartBody.writeField(out, boundary, "title", title)
+            MultipartBody.writeField(out, boundary, "location_label", location)
+            MultipartBody.writeFilePart(
+                out, boundary, "file", filename, mimeType,
+                documentFile, BoundedIo.MAX_DOCUMENT_BYTES,
+            )
+            if (selfieFile != null) {
+                MultipartBody.writeFilePart(
+                    out, boundary, "selfie", "signing-photo.jpg", "image/jpeg",
+                    selfieFile, BoundedIo.MAX_PHOTO_BYTES,
+                )
+            }
+            MultipartBody.writeClosing(out, boundary)
         }
-        field("title", title)
-        field("location_label", location)
-        output.write(("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${multipartSafe(filename)}\"\r\n" +
-            "Content-Type: ${multipartSafe(mimeType)}\r\n\r\n").toByteArray(StandardCharsets.UTF_8))
-        output.write(bytes)
-        output.write("\r\n".toByteArray(StandardCharsets.UTF_8))
-        if (selfie != null) {
-            output.write(("--$boundary\r\nContent-Disposition: form-data; name=\"selfie\"; filename=\"signing-photo.jpg\"\r\n" +
-                "Content-Type: image/jpeg\r\n\r\n").toByteArray(StandardCharsets.UTF_8))
-            output.write(selfie)
-            output.write("\r\n".toByteArray(StandardCharsets.UTF_8))
+        try {
+            val response = requestRawFile(
+                "POST",
+                "/v1/documents/sign",
+                token,
+                body,
+                "multipart/form-data; boundary=$boundary",
+                maxResponseBytes = BoundedIo.MAX_JSON_BYTES,
+            )
+            return JSONObject(String(response.body, StandardCharsets.UTF_8))
+        } finally {
+            body.delete()
         }
-        output.write("--$boundary--\r\n".toByteArray(StandardCharsets.UTF_8))
-        val response = requestRaw(
-            "POST", "/v1/documents/sign", token, output.toByteArray(),
-            "multipart/form-data; boundary=$boundary",
-        )
-        return JSONObject(String(response.body, StandardCharsets.UTF_8))
     }
 
     private fun optText(obj: JSONObject, key: String): String {
@@ -645,24 +661,52 @@ object VaultApi {
         return request("POST", "/v1/documents/shares/scan", token, body)
     }
 
-    fun downloadSharedDocument(token: String, shareToken: String): ByteArray {
+    fun downloadSharedDocumentToFile(
+        token: String,
+        shareToken: String,
+        target: File,
+        maxBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
+    ): File {
         val body = JSONObject().put("token", shareToken)
-        return requestRaw(
-            "POST", "/v1/documents/shares/download", token,
-            body.toString().toByteArray(StandardCharsets.UTF_8), "application/json",
-        ).body
+        return downloadToFile(
+            "POST",
+            "/v1/documents/shares/download",
+            token,
+            body.toString().toByteArray(StandardCharsets.UTF_8),
+            "application/json",
+            target,
+            maxBytes,
+        )
     }
 
-    fun downloadDocument(token: String, docId: String): ByteArray =
-        requestRaw("GET", "/v1/documents/$docId/download", token, null, null).body
+    fun downloadDocumentToFile(
+        token: String,
+        docId: String,
+        target: File,
+        maxBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
+    ): File = downloadToFile(
+        "GET",
+        "/v1/documents/$docId/download",
+        token,
+        null,
+        null,
+        target,
+        maxBytes,
+    )
 
     fun verifyDocument(token: String, docId: String): JSONObject {
-        val response = requestRaw("GET", "/v1/documents/verify/$docId", token, null, null)
+        val response = requestRaw(
+            "GET", "/v1/documents/verify/$docId", token, null, null,
+            maxResponseBytes = BoundedIo.MAX_JSON_BYTES,
+        )
         return JSONObject(String(response.body, StandardCharsets.UTF_8))
     }
 
     fun documentEvents(token: String, docId: String): JSONArray {
-        val response = requestRaw("GET", "/v1/documents/$docId/events", token, null, null)
+        val response = requestRaw(
+            "GET", "/v1/documents/$docId/events", token, null, null,
+            maxResponseBytes = BoundedIo.MAX_JSON_BYTES,
+        )
         return JSONObject(String(response.body, StandardCharsets.UTF_8)).optJSONArray("events") ?: JSONArray()
     }
 
@@ -671,19 +715,34 @@ object VaultApi {
         docId: String,
         filename: String,
         mimeType: String,
-        bytes: ByteArray,
+        photoFile: File,
+        tempDirectory: File,
     ): JSONObject {
+        require(photoFile.isFile) { "The selected photo is no longer available." }
+        if (photoFile.length() > BoundedIo.MAX_PHOTO_BYTES) {
+            throw BoundedIo.TooLargeException(BoundedIo.MAX_PHOTO_BYTES)
+        }
         val boundary = "----WebAuth" + VaultCrypto.b64(VaultCrypto.randomBytes(12)).replace("=", "")
-        val output = ByteArrayOutputStream()
-        output.write(("--$boundary\r\nContent-Disposition: form-data; name=\"photos\"; filename=\"${multipartSafe(filename)}\"\r\n" +
-            "Content-Type: ${multipartSafe(mimeType)}\r\n\r\n").toByteArray(StandardCharsets.UTF_8))
-        output.write(bytes)
-        output.write("\r\n--$boundary--\r\n".toByteArray(StandardCharsets.UTF_8))
-        val response = requestRaw(
-            "POST", "/v1/documents/verify/$docId/compare", token, output.toByteArray(),
-            "multipart/form-data; boundary=$boundary",
-        )
-        return JSONObject(String(response.body, StandardCharsets.UTF_8))
+        val body = MultipartBody.write(tempDirectory, "compare-") { out ->
+            MultipartBody.writeFilePart(
+                out, boundary, "photos", filename, mimeType,
+                photoFile, BoundedIo.MAX_PHOTO_BYTES,
+            )
+            MultipartBody.writeClosing(out, boundary)
+        }
+        try {
+            val response = requestRawFile(
+                "POST",
+                "/v1/documents/verify/$docId/compare",
+                token,
+                body,
+                "multipart/form-data; boundary=$boundary",
+                maxResponseBytes = BoundedIo.MAX_JSON_BYTES,
+            )
+            return JSONObject(String(response.body, StandardCharsets.UTF_8))
+        } finally {
+            body.delete()
+        }
     }
 
     fun deleteItem(
@@ -988,48 +1047,56 @@ object VaultApi {
         bodyBytes: ByteArray?,
         contentType: String?,
         maxResponseBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
+    ): RawResponse = performRawRequest(
+        method = method,
+        path = path,
+        token = token,
+        bodyHash = sha256Hex(bodyBytes ?: ByteArray(0)),
+        bodyLength = bodyBytes?.size?.toLong(),
+        contentType = contentType,
+        maxResponseBytes = maxResponseBytes,
+        writeBody = { out -> if (bodyBytes != null) out.write(bodyBytes) },
+    )
+
+    private fun requestRawFile(
+        method: String,
+        path: String,
+        token: String?,
+        body: MultipartBody,
+        contentType: String,
+        maxResponseBytes: Long = BoundedIo.MAX_RESPONSE_BYTES,
+    ): RawResponse = performRawRequest(
+        method = method,
+        path = path,
+        token = token,
+        bodyHash = body.sha256Hex,
+        bodyLength = body.file.length(),
+        contentType = contentType,
+        maxResponseBytes = maxResponseBytes,
+        writeBody = { out ->
+            body.file.inputStream().use { input ->
+                BoundedIo.copy(input, out, body.file.length())
+            }
+        },
+    )
+
+    private fun performRawRequest(
+        method: String,
+        path: String,
+        token: String?,
+        bodyHash: String,
+        bodyLength: Long?,
+        contentType: String?,
+        maxResponseBytes: Long,
+        writeBody: (OutputStream) -> Unit,
     ): RawResponse {
-        val auth = deviceAuth
-        val connection = (URL(BASE_URL + path).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = 20_000
-            readTimeout = 120_000
-            setRequestProperty("Accept", "application/json, application/pdf")
-            setRequestProperty("X-WebAuth-Client", BuildConfig.VERSION_NAME)
-            val sessionEpoch = if (VaultSession.vaultKey != null) {
-                VaultSession.vaultEpoch.takeIf { it > 0 }
-            } else {
-                null
-            }
-            if (sessionEpoch != null) {
-                setRequestProperty("X-WebAuth-Vault-Epoch", sessionEpoch.toString())
-            }
-            if (auth != null) {
-                val timestamp = (System.currentTimeMillis() / 1000).toString()
-                val nonce = Base64.getUrlEncoder().withoutPadding()
-                    .encodeToString(VaultCrypto.randomBytes(16))
-                val bodyHash = sha256Hex(bodyBytes ?: ByteArray(0))
-                val canonical = buildString {
-                    append("$method\n$path\n$bodyHash\n$timestamp\n$nonce")
-                    if (sessionEpoch != null) append("\n$sessionEpoch")
-                }
-                val signature = Base64.getEncoder().encodeToString(
-                    DeviceSigner.sign(canonical.toByteArray(StandardCharsets.UTF_8))
-                )
-                setRequestProperty("X-WebAuth-Device", auth.deviceId.toString())
-                setRequestProperty("X-WebAuth-Timestamp", timestamp)
-                setRequestProperty("X-WebAuth-Nonce", nonce)
-                setRequestProperty("X-WebAuth-Signature", signature)
-            } else if (token != null) {
-                setRequestProperty("Authorization", "Bearer $token")
-            }
-            if (bodyBytes != null) {
-                doOutput = true
-                if (contentType != null) setRequestProperty("Content-Type", contentType)
-            }
-        }
+        val connection = openAuthedConnection(
+            method, path, token, bodyHash, bodyLength, contentType,
+        )
         try {
-            if (bodyBytes != null) connection.outputStream.use { it.write(bodyBytes) }
+            if (bodyLength != null) {
+                connection.outputStream.use { out -> writeBody(out) }
+            }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val data = stream?.use { input ->
@@ -1048,10 +1115,110 @@ object VaultApi {
             return RawResponse(code, data)
         } catch (exc: VaultApiException) {
             throw exc
+        } catch (exc: BoundedIo.TooLargeException) {
+            throw VaultApiException(413, exc.message ?: "The upload was larger than the allowed limit.")
         } catch (exc: IOException) {
             throw VaultNetworkException()
         } finally {
             connection.disconnect()
+        }
+    }
+
+    private fun downloadToFile(
+        method: String,
+        path: String,
+        token: String,
+        bodyBytes: ByteArray?,
+        contentType: String?,
+        target: File,
+        maxBytes: Long,
+    ): File {
+        val connection = openAuthedConnection(
+            method,
+            path,
+            token,
+            sha256Hex(bodyBytes ?: ByteArray(0)),
+            bodyBytes?.size?.toLong(),
+            contentType,
+        )
+        try {
+            if (bodyBytes != null) {
+                connection.outputStream.use { it.write(bodyBytes) }
+            }
+            val code = connection.responseCode
+            if (code in 200..299) {
+                val input = connection.inputStream
+                input.use {
+                    try {
+                        BoundedIo.copyToFile(it, target, maxBytes)
+                    } catch (_: BoundedIo.TooLargeException) {
+                        throw VaultApiException(code, "The download was larger than the allowed limit.")
+                    }
+                }
+                return target
+            }
+            val error = connection.errorStream?.use {
+                BoundedIo.readBytes(it, BoundedIo.MAX_JSON_BYTES)
+            } ?: ByteArray(0)
+            val detail = runCatching {
+                JSONObject(String(error, StandardCharsets.UTF_8)).opt("detail")
+            }.getOrNull()
+            throw VaultApiException(code, httpErrorMessage(code, detail))
+        } catch (exc: VaultApiException) {
+            throw exc
+        } catch (exc: IOException) {
+            throw VaultNetworkException()
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun openAuthedConnection(
+        method: String,
+        path: String,
+        token: String?,
+        bodyHash: String,
+        bodyLength: Long?,
+        contentType: String?,
+    ): HttpURLConnection {
+        val auth = deviceAuth
+        return (URL(BASE_URL + path).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 20_000
+            readTimeout = 120_000
+            setRequestProperty("Accept", "application/json, application/pdf")
+            setRequestProperty("X-WebAuth-Client", BuildConfig.VERSION_NAME)
+            val sessionEpoch = if (VaultSession.vaultKey != null) {
+                VaultSession.vaultEpoch.takeIf { it > 0 }
+            } else {
+                null
+            }
+            if (sessionEpoch != null) {
+                setRequestProperty("X-WebAuth-Vault-Epoch", sessionEpoch.toString())
+            }
+            if (auth != null) {
+                val timestamp = (System.currentTimeMillis() / 1000).toString()
+                val nonce = Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(VaultCrypto.randomBytes(16))
+                val canonical = buildString {
+                    append("$method\n$path\n$bodyHash\n$timestamp\n$nonce")
+                    if (sessionEpoch != null) append("\n$sessionEpoch")
+                }
+                val signature = Base64.getEncoder().encodeToString(
+                    DeviceSigner.sign(canonical.toByteArray(StandardCharsets.UTF_8))
+                )
+                setRequestProperty("X-WebAuth-Device", auth.deviceId.toString())
+                setRequestProperty("X-WebAuth-Timestamp", timestamp)
+                setRequestProperty("X-WebAuth-Nonce", nonce)
+                setRequestProperty("X-WebAuth-Signature", signature)
+            } else if (token != null) {
+                setRequestProperty("Authorization", "Bearer $token")
+            }
+            if (bodyLength != null) {
+                doOutput = true
+                setFixedLengthStreamingMode(bodyLength)
+                if (contentType != null) setRequestProperty("Content-Type", contentType)
+            }
         }
     }
 

@@ -8,10 +8,11 @@
 - Play production at preparation time: **1.13.1 (62)** — the 1.13.2 Play rollout is pending
 - Licence: MIT (see [LICENSE](../LICENSE))
 
-The source for 1.13.2 is the reliability update recorded in [CHANGELOG.md](../CHANGELOG.md).
+The source for 1.13.2 is the reliability update recorded in [CHANGELOG.md](../CHANGELOG.md). The locally prepared artefacts below were rebuilt after the cache/token/streaming hardening changes on `main`; test coverage and known gaps are recorded in [TESTING.md](TESTING.md).
 
-- Build source commit: `073f229c154b75a051617d5b5067cdbc7929ebbf`
-- Follow-up CI/README commit on `main`: `57023bbcb9521d7bf29090daaac3ce4979ff452a` (does not change application source)
+- Initial 1.13.2 reliability commit: `073f229c154b75a051617d5b5067cdbc7929ebbf`
+- Follow-up CI/README commit: `57023bbcb9521d7bf29090daaac3ce4979ff452a` (no application source change)
+- Reliability-hardening changes on `main` after `9839080` are the build source for the rebuilt artefacts below (device-token saved-state fix, cache write gate, streaming uploads/downloads, cache exception surfacing, instrumentation tests)
 - Initial 1.13.1 release tag: `v1.13.1` at `0967dd257df4cae4907362fd55eb12f1c434e292` (GitHub Release published)
 
 ## Signing identity
@@ -28,8 +29,8 @@ These were built and signed from the 1.13.2 source with the release key, then ve
 
 | Artefact | SHA-256 |
 |---|---|
-| `webauth-1.13.2.apk` | `3b0b5e6dfcc671014aadf290e49ec90f5176a607b0318aa94d32cc665d5ea70c` |
-| `webauth-1.13.2.aab` | `b23dbcfb4b95850df31188c424ac474a2af9471a09766f6aaf18c8a2b52d0df5` |
+| `webauth-1.13.2.apk` | `dec53fa31bebfe1b8a7a2548de75b824d2653f67b8b9072818a5891cbae29f9b` |
+| `webauth-1.13.2.aab` | `a9656880eec2e6986ad9e1b97d79e6e9194c35451628e53c8843dba2fda0e5f8` |
 
 The previously published 1.13.1 source archive remains at <https://webauth.com.au/download/webauth-source-1.13.1.zip> (SHA-256 `eb5f5fdd72e1abe8a4b866f9d8d4361e74c5f651281eb9abcc181bbdfc25bd47`) until the 1.13.2 site release is published.
 

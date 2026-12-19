@@ -72,17 +72,11 @@ class DocumentsActivity : AppCompatActivity() {
     private var pendingScanMode = SCAN_DOCUMENT
     private var lastDocumentId: String? = null
     private var resumePendingAuth = false
+    private val fileStore by lazy { DocumentFileStore(applicationContext) }
 
     private enum class PendingStage { NONE, AWAITING_AUTH, AWAITING_SELFIE }
 
     private data class PendingUpload(
-        val path: String,
-        val name: String,
-        val mime: String,
-        val token: String,
-    )
-
-    private data class SelectedUpload(
         val path: String,
         val name: String,
         val mime: String,
@@ -121,27 +115,11 @@ class DocumentsActivity : AppCompatActivity() {
         val path = result.data?.getStringExtra(SelfieCaptureActivity.EXTRA_PATH)
         if (result.resultCode != RESULT_OK || pending == null || path.isNullOrBlank()) {
             if (pending != null) deletePendingFileAsync(pending.path)
+            if (!path.isNullOrBlank()) deleteSelfieFileAsync(path)
             toast("Signing photo was not captured.")
             return@registerForActivityResult
         }
-        lifecycleScope.launch {
-            try {
-                val selfie = withContext(Dispatchers.IO) {
-                    val file = File(path)
-                    try {
-                        BoundedIo.readFile(file, BoundedIo.MAX_PHOTO_BYTES)
-                    } finally {
-                        file.delete()
-                    }
-                }
-                uploadAndSign(pending, selfie)
-            } catch (exc: CancellationException) {
-                throw exc
-            } catch (exc: Exception) {
-                deletePendingFileAsync(pending.path)
-                toast(exc.message ?: "Could not read the signing photo.")
-            }
-        }
+        uploadAndSign(pending, path)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -155,9 +133,10 @@ class DocumentsActivity : AppCompatActivity() {
         }
         lifecycleScope.launch {
             withContext(Dispatchers.IO) {
-                cleanStaleSelfies()
-                cleanStaleDocuments()
-                cleanStalePendingUploads()
+                val now = System.currentTimeMillis()
+                fileStore.cleanStaleSelfies(now)
+                fileStore.cleanStaleDocuments(now)
+                fileStore.cleanStalePendingUploads(now)
             }
         }
         val context = this
@@ -193,7 +172,6 @@ class DocumentsActivity : AppCompatActivity() {
             outState.putString(STATE_PENDING_UPLOAD_PATH, upload.path)
             outState.putString(STATE_PENDING_UPLOAD_NAME, upload.name)
             outState.putString(STATE_PENDING_UPLOAD_MIME, upload.mime)
-            outState.putString(STATE_PENDING_UPLOAD_TOKEN, upload.token)
             outState.putString(STATE_PENDING_STAGE, pendingStage.name)
         }
     }
@@ -206,14 +184,15 @@ class DocumentsActivity : AppCompatActivity() {
         val path = state.getString(STATE_PENDING_UPLOAD_PATH)
         val name = state.getString(STATE_PENDING_UPLOAD_NAME)
         val mime = state.getString(STATE_PENDING_UPLOAD_MIME)
-        val token = state.getString(STATE_PENDING_UPLOAD_TOKEN)
         val stage = runCatching {
             PendingStage.valueOf(state.getString(STATE_PENDING_STAGE) ?: PendingStage.NONE.name)
         }.getOrDefault(PendingStage.NONE)
         if (!path.isNullOrBlank() && !name.isNullOrBlank() && !mime.isNullOrBlank() &&
-            !token.isNullOrBlank() && stage != PendingStage.NONE && File(path).isFile
+            stage != PendingStage.NONE && File(path).isFile
         ) {
-            pendingUpload = PendingUpload(path, name, mime, token)
+            // The device token is intentionally not saved in instance state;
+            // uploadAndSign reads the current session token when it needs it.
+            pendingUpload = PendingUpload(path, name, mime)
             pendingStage = stage
             resumePendingAuth = stage == PendingStage.AWAITING_AUTH && pendingCameraActionTag == null
         } else if (!path.isNullOrBlank() && File(path).isFile) {
@@ -236,7 +215,7 @@ class DocumentsActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (isFinishing && !busy) {
-            pendingUpload?.let { upload -> Thread { deletePendingFile(upload.path) }.start() }
+            pendingUpload?.let { upload -> Thread { fileStore.deletePendingFile(upload.path) }.start() }
         }
         super.onDestroy()
     }
@@ -987,19 +966,9 @@ class DocumentsActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val file = withContext(Dispatchers.IO) {
-                    val bytes = VaultApi.downloadSharedDocument(authToken, shareToken)
-                    val dir = File(cacheDir, "signed-documents").apply { mkdirs() }
-                    val safeId = (shareId.ifBlank { shareToken })
-                        .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
-                        .take(80)
-                        .ifBlank { "shared" }
-                    val target = File(dir, "received-$safeId.pdf")
-                    val canonicalDir = dir.canonicalFile
-                    if (!target.canonicalFile.path.startsWith(canonicalDir.path + File.separator)) {
-                        throw IllegalStateException("Invalid document name.")
-                    }
-                    target.writeBytes(bytes)
-                    target
+                    val safeId = DocumentFileStore.safeComponent(shareId.ifBlank { shareToken }, "shared")
+                    val target = fileStore.signedDocumentFile("received-$safeId.pdf")
+                    VaultApi.downloadSharedDocumentToFile(authToken, shareToken, target)
                 }
                 shareStatusView.text = ""
                 val uri = androidx.core.content.FileProvider.getUriForFile(
@@ -1050,8 +1019,7 @@ class DocumentsActivity : AppCompatActivity() {
     }
 
     private fun prepareUpload(uri: Uri) {
-        val token = token() ?: return
-        if (busy) return
+        if (token() == null || busy) return
         pendingUpload?.let { deletePendingFileAsync(it.path) }
         pendingUpload = null
         pendingStage = PendingStage.NONE
@@ -1059,7 +1027,7 @@ class DocumentsActivity : AppCompatActivity() {
         statusView.text = "Reading document…"
         lifecycleScope.launch {
             try {
-                val selected = withContext(Dispatchers.IO) { stageSelectedDocument(uri) }
+                val selected = withContext(Dispatchers.IO) { fileStore.stageDocument(uri) }
                 if (isFinishing || isDestroyed) {
                     deletePendingFileAsync(selected.path)
                     return@launch
@@ -1083,7 +1051,7 @@ class DocumentsActivity : AppCompatActivity() {
                     .setNegativeButton("Cancel") { _, _ -> deletePendingFileAsync(selected.path) }
                     .setOnCancelListener { deletePendingFileAsync(selected.path) }
                     .setPositiveButton("Continue") { _, _ ->
-                        pendingUpload = PendingUpload(selected.path, selected.name, selected.mime, token)
+                        pendingUpload = PendingUpload(selected.path, selected.name, selected.mime)
                         pendingStage = PendingStage.AWAITING_AUTH
                         authenticateForSigning()
                     }
@@ -1095,30 +1063,6 @@ class DocumentsActivity : AppCompatActivity() {
                 toast(exc.message ?: "Could not read that document.")
             }
         }
-    }
-
-    private fun stageSelectedDocument(uri: Uri): SelectedUpload {
-        val resolver = contentResolver
-        var name = "document.pdf"
-        var size = 0L
-        resolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (cursor.moveToFirst()) {
-                if (nameIndex >= 0) name = cursor.getString(nameIndex) ?: name
-                if (sizeIndex >= 0) size = cursor.getLong(sizeIndex)
-            }
-        }
-        if (size > BoundedIo.MAX_DOCUMENT_BYTES) {
-            throw BoundedIo.TooLargeException(BoundedIo.MAX_DOCUMENT_BYTES)
-        }
-        val mime = resolver.getType(uri) ?: if (name.lowercase().endsWith(".pdf")) "application/pdf" else "image/*"
-        val dir = File(cacheDir, PENDING_DIR).apply { mkdirs() }
-        val target = File(dir, "upload-${System.currentTimeMillis()}-${UUID.randomUUID()}.bin")
-        val input = resolver.openInputStream(uri)
-            ?: throw IllegalStateException("Could not read that document.")
-        input.use { BoundedIo.copyToFile(it, target, BoundedIo.MAX_DOCUMENT_BYTES) }
-        return SelectedUpload(target.absolutePath, name, mime)
     }
 
     private fun withCamera(tag: String, action: () -> Unit) {
@@ -1177,39 +1121,57 @@ class DocumentsActivity : AppCompatActivity() {
         selfieCapture.launch(Intent(this, SelfieCaptureActivity::class.java))
     }
 
-    private fun uploadAndSign(pending: PendingUpload, selfie: ByteArray) {
-        if (busy) {
+    private fun uploadAndSign(pending: PendingUpload, selfiePath: String) {
+        val authToken = token()
+        if (busy || authToken.isNullOrBlank()) {
             deletePendingFileAsync(pending.path)
+            deleteSelfieFileAsync(selfiePath)
+            if (authToken.isNullOrBlank()) toast("Unlock the vault and try again.")
             return
         }
         busy = true
         statusView.setTextColor(Palette.SLATE)
         statusView.text = "Signing and emailing…"
         lifecycleScope.launch {
+            var cleaned = false
+            fun cleanUp() {
+                if (cleaned) return
+                cleaned = true
+                fileStore.deletePendingFile(pending.path)
+                fileStore.deleteSelfieFile(selfiePath)
+            }
             try {
                 val result = withContext(Dispatchers.IO) {
                     val docFile = File(pending.path)
+                    val selfieFile = File(selfiePath)
+                    val tempDir = fileStore.pendingDirectory()
                     try {
-                        val documentBytes = BoundedIo.readFile(docFile, BoundedIo.MAX_DOCUMENT_BYTES)
                         VaultApi.signDocument(
-                            pending.token,
+                            authToken,
                             pending.name,
                             pending.mime,
-                            documentBytes,
+                            docFile,
                             pending.name,
                             "",
-                            selfie,
+                            selfieFile.takeIf { it.isFile },
+                            tempDir,
                         )
                     } finally {
-                        deletePendingFile(pending.path)
+                        cleanUp()
                     }
                 }
                 val delivered = result.optBoolean("emailed", false)
                 toast(if (delivered) "Signed. A copy was emailed to you." else "Signed. Email delivery failed; use Download.")
                 refreshDocuments()
             } catch (exc: CancellationException) {
+                if (!cleaned) {
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { cleanUp() }
+                }
                 throw exc
             } catch (exc: Exception) {
+                if (!cleaned) {
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { cleanUp() }
+                }
                 statusView.setTextColor(Palette.RED)
                 statusView.text = exc.message ?: "Could not sign the document."
             } finally {
@@ -1425,60 +1387,25 @@ class DocumentsActivity : AppCompatActivity() {
         copySensitive("WebAuth Secure Share", value, clearAfterMs = 60_000)
     }
 
-    private fun cleanStaleSelfies() {
-        val cutoff = System.currentTimeMillis() - 60 * 60 * 1000
-        cacheDir.listFiles { file ->
-            file.isFile && file.name.startsWith("signing-") &&
-                file.name.endsWith(".jpg") && file.lastModified() < cutoff
-        }?.forEach { it.delete() }
-    }
-
-    private fun cleanStaleDocuments() {
-        val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000
-        File(cacheDir, "signed-documents").listFiles { file ->
-            file.isFile && file.name.endsWith(".pdf") && file.lastModified() < cutoff
-        }?.forEach { it.delete() }
-    }
-
-    private fun cleanStalePendingUploads() {
-        val cutoff = System.currentTimeMillis() - 60 * 60 * 1000
-        File(cacheDir, PENDING_DIR).listFiles { file ->
-            file.isFile && file.lastModified() < cutoff
-        }?.forEach { it.delete() }
-    }
-
-    private fun deletePendingFile(path: String?) {
-        if (path.isNullOrBlank()) return
-        runCatching {
-            val dir = File(cacheDir, PENDING_DIR).canonicalFile
-            val file = File(path).canonicalFile
-            if (file.path.startsWith(dir.path + File.separator)) file.delete()
-        }
-    }
-
     private fun deletePendingFileAsync(path: String?) {
         if (path.isNullOrBlank()) return
-        lifecycleScope.launch(Dispatchers.IO) { deletePendingFile(path) }
+        lifecycleScope.launch(Dispatchers.IO) { fileStore.deletePendingFile(path) }
+    }
+
+    private fun deleteSelfieFileAsync(path: String?) {
+        if (path.isNullOrBlank()) return
+        lifecycleScope.launch(Dispatchers.IO) { fileStore.deleteSelfieFile(path) }
     }
 
     private fun download(doc: DocumentSummary, token: String) {
         lifecycleScope.launch {
             try {
                 val file = withContext(Dispatchers.IO) {
-                    val bytes = VaultApi.downloadDocument(token, doc.id)
                     // Never use a server-supplied filename as a path. The id is the
                     // only component, and the file stays inside signed-documents/.
-                    val dir = File(cacheDir, "signed-documents").apply { mkdirs() }
-                    val safeId = doc.id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
-                        .take(80)
-                        .ifBlank { "document" }
-                    val target = File(dir, "$safeId.pdf")
-                    val canonicalDir = dir.canonicalFile
-                    if (!target.canonicalFile.path.startsWith(canonicalDir.path + File.separator)) {
-                        throw IllegalStateException("Invalid document name.")
-                    }
-                    target.writeBytes(bytes)
-                    target
+                    val safeId = DocumentFileStore.safeComponent(doc.id, "document")
+                    val target = fileStore.signedDocumentFile("$safeId.pdf")
+                    VaultApi.downloadDocumentToFile(token, doc.id, target)
                 }
                 val uri = androidx.core.content.FileProvider.getUriForFile(
                     this@DocumentsActivity,
@@ -1555,14 +1482,18 @@ class DocumentsActivity : AppCompatActivity() {
         statusView.text = "Comparing the photo with the registered document…"
         lifecycleScope.launch {
             try {
-                val (bytes, mime) = withContext(Dispatchers.IO) {
-                    val input = contentResolver.openInputStream(uri)
-                        ?: throw IllegalStateException("Could not read that photo.")
-                    val data = input.use { BoundedIo.readBytes(it, BoundedIo.MAX_PHOTO_BYTES) }
-                    data to (contentResolver.getType(uri) ?: "image/*")
-                }
                 val result = withContext(Dispatchers.IO) {
-                    VaultApi.compareDocument(token, id, "photo.jpg", mime, bytes)
+                    val tempDir = fileStore.pendingDirectory()
+                    val photoFile = fileStore.newPendingFile("compare-")
+                    try {
+                        val input = contentResolver.openInputStream(uri)
+                            ?: throw IllegalStateException("Could not read that photo.")
+                        input.use { BoundedIo.copyToFile(it, photoFile, BoundedIo.MAX_PHOTO_BYTES) }
+                        val mime = contentResolver.getType(uri) ?: "image/*"
+                        VaultApi.compareDocument(token, id, "photo.jpg", mime, photoFile, tempDir)
+                    } finally {
+                        runCatching { photoFile.delete() }
+                    }
                 }
                 statusView.text = ""
                 AlertDialog.Builder(this@DocumentsActivity)
@@ -1597,7 +1528,6 @@ class DocumentsActivity : AppCompatActivity() {
         private const val CAMERA_DOC_SCAN = "camera_doc_scan"
         private const val CAMERA_SHARE_SCAN = "camera_share_scan"
         private const val CAMERA_SELFIE = "camera_selfie"
-        private const val PENDING_DIR = "pending-signing"
         private const val STATE_CURRENT_TAB = "documents_state_tab"
         private const val STATE_PENDING_SCAN_MODE = "documents_state_scan_mode"
         private const val STATE_LAST_DOCUMENT_ID = "documents_state_last_document_id"
@@ -1605,7 +1535,6 @@ class DocumentsActivity : AppCompatActivity() {
         private const val STATE_PENDING_UPLOAD_PATH = "documents_state_upload_path"
         private const val STATE_PENDING_UPLOAD_NAME = "documents_state_upload_name"
         private const val STATE_PENDING_UPLOAD_MIME = "documents_state_upload_mime"
-        private const val STATE_PENDING_UPLOAD_TOKEN = "documents_state_upload_token"
         private const val STATE_PENDING_STAGE = "documents_state_upload_stage"
     }
 }
