@@ -61,6 +61,9 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.coroutines.resume
+import au.com.webauth.consistency.DownloadRevisionPolicy
+import au.com.webauth.data.ScreenFeedback
+import au.com.webauth.data.ScreenFeedbackPolicy
 
 class DocumentsActivity : AppCompatActivity() {
     private lateinit var prefs: VaultPrefs
@@ -1238,51 +1241,9 @@ class DocumentsActivity : AppCompatActivity() {
                     withContext(Dispatchers.IO) { sendToServer(operationId, payloadHash) }
                 }
                 cleanUpSafely()
-                when (outcome) {
-                    is VaultRepository.DurableSignResult.Signed -> {
-                        // D-48: delivery wording depends strictly on the server evidence.
-                        toast(
-                            SigningOutcomeMessages.signed(
-                                outcome.response.emailed,
-                                outcome.response.deliveryState,
-                            ),
-                        )
-                        refreshDocuments()
-                    }
-                    is VaultRepository.DurableSignResult.AcceptedWithoutResult -> {
-                        // D-48: accepted without result metadata is NOT "Signed".
-                        toast(SigningOutcomeMessages.ACCEPTED_AWAITING_CONFIRMATION)
-                        refreshDocuments()
-                    }
-                    is VaultRepository.DurableSignResult.ServerAcceptedPersistencePending -> {
-                        // D-46/D-48: server accepted, local confirmation pending;
-                        // keep the awaiting-confirmation wording, never "Signed".
-                        statusView.setTextColor(Palette.SLATE)
-                        statusView.text = "${SigningOutcomeMessages.ACCEPTED_AWAITING_CONFIRMATION} " +
-                            "Your drive will reconcile this locally when storage is available."
-                        toast(SigningOutcomeMessages.ACCEPTED_AWAITING_CONFIRMATION)
-                        refreshDocuments(preserveStatus = true)
-                    }
-                    is VaultRepository.DurableSignResult.LocalPersistencePending -> {
-                        statusView.setTextColor(Palette.RED)
-                        statusView.text = outcome.message
-                        refreshDocuments(preserveStatus = true)
-                    }
-                    is VaultRepository.DurableSignResult.Refused -> {
-                        statusView.setTextColor(Palette.RED)
-                        statusView.text = outcome.message
-                    }
-                    is VaultRepository.DurableSignResult.Unknown -> {
-                        statusView.setTextColor(Palette.RED)
-                        statusView.text = "The signing outcome is unknown (${outcome.message}). " +
-                            "It will not be retried automatically. Check your documents before signing again."
-                        refreshDocuments(preserveStatus = true)
-                    }
-                    is VaultRepository.DurableSignResult.NotStarted -> {
-                        statusView.setTextColor(Palette.RED)
-                        statusView.text = "${outcome.message} Nothing was sent."
-                    }
-                }
+                // Wording, severity and refresh behaviour of every outcome:
+                // ScreenFeedbackPolicy.forSigning (unit tested; D-46/D-48/Q-3).
+                showFeedback(ScreenFeedbackPolicy.forSigning(outcome))
             } catch (exc: CancellationException) {
                 cleanUpSafely()
                 throw exc
@@ -1292,6 +1253,23 @@ class DocumentsActivity : AppCompatActivity() {
                 statusView.text = exc.message ?: "Could not sign the document."
             } finally {
                 busy = false
+            }
+        }
+    }
+
+    /** Render a [ScreenFeedback] decided by pure policy code. */
+    private fun showFeedback(feedback: ScreenFeedback) {
+        when (feedback) {
+            ScreenFeedback.Refresh -> refreshDocuments()
+            is ScreenFeedback.Toast -> {
+                toast(feedback.text)
+                if (feedback.thenRefresh) refreshDocuments()
+            }
+            is ScreenFeedback.Status -> {
+                statusView.setTextColor(if (feedback.warning) Palette.RED else Palette.SLATE)
+                statusView.text = feedback.text
+                feedback.alsoToast?.let { toast(it) }
+                if (feedback.refresh) refreshDocuments(preserveStatus = feedback.keepOnRefresh)
             }
         }
     }
@@ -1596,15 +1574,20 @@ class DocumentsActivity : AppCompatActivity() {
                         validator = { PdfRendererDocumentValidator.validate(it) },
                     )
                 }
-                val revision = downloaded.revision
-                    ?: throw IllegalStateException("The server did not provide a document revision; download refused.")
-                if (doc.revision > 0 && revision < doc.revision) {
-                    toast("A newer version is available. Refresh the list and try again.")
-                    return@launch
+                // D-26 checks: DownloadRevisionPolicy (unit tested).
+                val revision = when (val verdict = DownloadRevisionPolicy.check(doc.revision, downloaded.revision)) {
+                    is DownloadRevisionPolicy.Verdict.Publish -> verdict.revision
+                    DownloadRevisionPolicy.Verdict.OlderThanList -> {
+                        toast(DownloadRevisionPolicy.message(verdict).orEmpty())
+                        return@launch
+                    }
+                    else -> throw IllegalStateException(DownloadRevisionPolicy.message(verdict))
                 }
                 val digest = withContext(Dispatchers.IO) { FileDigest.sha256Hex(downloaded.file) }
                 val store = VaultStore(this@DocumentsActivity)
-                val scope = VaultSession.vaultKey?.let { store.scopeFor(it) } ?: store.signingScope()
+                // R-3: documents belong to the account (like signing records, Q-7),
+                // so their publication record must not depend on the vault key.
+                val scope = store.signingScope()
                     ?: throw IllegalStateException("Account identity unavailable; cannot save the document.")
                 val outcome = withContext(Dispatchers.IO) {
                     store.repository.publishDownloadedDocument(
@@ -1618,21 +1601,9 @@ class DocumentsActivity : AppCompatActivity() {
                         replaceAtomically(temp, finalFile)
                     }
                 }
-                when (outcome) {
-                    VaultRepository.PublicationResult.Published,
-                    VaultRepository.PublicationResult.Idempotent,
-                    -> Unit
-                    VaultRepository.PublicationResult.Superseded -> {
-                        toast("A newer version is already stored; kept the newer copy.")
-                        return@launch
-                    }
-                    VaultRepository.PublicationResult.DigestConflict -> {
-                        toast("This document changed on the server. Refresh and try again.")
-                        return@launch
-                    }
-                    is VaultRepository.PublicationResult.PersistenceFailed -> throw IllegalStateException(
-                        outcome.error.message ?: "Could not save the document revision.",
-                    )
+                ScreenFeedbackPolicy.forPublication(outcome)?.let {
+                    showFeedback(it)
+                    return@launch
                 }
                 val uri = androidx.core.content.FileProvider.getUriForFile(
                     this@DocumentsActivity,

@@ -58,6 +58,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import au.com.webauth.consistency.SyncScreenPolicy
+import au.com.webauth.data.ScreenFeedback
+import au.com.webauth.data.ScreenFeedbackPolicy
 
 class VaultFragment : Fragment() {
 
@@ -853,7 +856,7 @@ class VaultFragment : Fragment() {
                         if (!item.deleted) continue
                         val lastLive = books.itemLiveVersion(item.id)
                         val authenticated = try {
-                            if (item.format < 2 || item.ciphertext.isEmpty()) {
+                            if (!SyncScreenPolicy.tombstoneNeedsDecryption(item.format, item.ciphertext.isNotEmpty())) {
                                 // Legacy tombstone: no verifiable ciphertext.
                                 true
                             } else {
@@ -866,19 +869,22 @@ class VaultFragment : Fragment() {
                                     item.nonce,
                                     allowLegacyV1 = false,
                                 )
-                                decrypted.format == 2 &&
-                                    org.json.JSONObject(decrypted.plaintext).optBoolean("deleted", false)
+                                SyncScreenPolicy.decryptedTombstoneAuthenticates(
+                                    decrypted.format,
+                                    org.json.JSONObject(decrypted.plaintext).optBoolean("deleted", false),
+                                )
                             }
                         } catch (_: Exception) {
                             false
                         }
-                        if (!authenticated || VaultSyncPolicy.tombstoneIsInjection(lastLive, item.version)) {
-                            tombstoneIssue = true
-                        } else {
-                            // D-49: explicit authenticated deletion evidence, written
-                            // atomically with the high-water version under one gate.
-                            books.noteItemTombstone(item.id, item.version)
-                            authenticatedTombstones[item.id] = item.version
+                        when (SyncScreenPolicy.classifyTombstone(authenticated, lastLive, item.version)) {
+                            SyncScreenPolicy.TombstoneVerdict.INTEGRITY_ISSUE -> tombstoneIssue = true
+                            SyncScreenPolicy.TombstoneVerdict.RECORD -> {
+                                // D-49: explicit authenticated deletion evidence, written
+                                // atomically with the high-water version under one gate.
+                                books.noteItemTombstone(item.id, item.version)
+                                authenticatedTombstones[item.id] = item.version
+                            }
                         }
                     }
                 }
@@ -891,7 +897,7 @@ class VaultFragment : Fragment() {
                         store.repository.saveBookkeeping(mode.scope, books)
                     }
                     statusView?.setTextColor(Palette.RED)
-                    statusView?.text = "Integrity warning: the server returned an incomplete or rolled-back item set; showing the last known-good cache."
+                    statusView?.text = SyncScreenPolicy.INTEGRITY_WARNING
                     return@launch
                 }
                 val badItemIds = mutableSetOf<String>()
@@ -900,7 +906,7 @@ class VaultFragment : Fragment() {
                     remote.filterNot { it.deleted }.mapNotNull { item ->
                         try {
                             val highWater = books.itemVersionHighWater(item.id)
-                            if (item.version < highWater) {
+                            if (SyncScreenPolicy.isRollback(item.version, highWater)) {
                                 throw IllegalStateException("Rollback detected for ${item.id}")
                             }
                             val decryptedItem = VaultCrypto.decryptItemWithFormat(
@@ -935,7 +941,7 @@ class VaultFragment : Fragment() {
                         if (!VaultSession.isCurrent(generation) ||
                             cacheGate.currentRevision() != cacheRevision
                         ) break
-                        if (books.itemFormatIsV2(item.id) || formats[item.id] == 2 || !canMigrate) {
+                        if (!SyncScreenPolicy.needsFormatMigration(books.itemFormatIsV2(item.id), formats[item.id], canMigrate)) {
                             result.add(item)
                             continue
                         }
@@ -985,14 +991,10 @@ class VaultFragment : Fragment() {
                         visibleItems = if (badItemIds.isEmpty()) {
                             migratedItems
                         } else {
-                            val byId = migratedItems.associateBy { it.id }.toMutableMap()
                             val cachedItems = withContext(Dispatchers.IO) {
                                 cacheGate.withRead { VaultCache(context).load(key) }
                             }
-                            for (item in cachedItems) {
-                                if (item.id in badItemIds) byId[item.id] = item
-                            }
-                            byId.values.toList()
+                            SyncScreenPolicy.mergeWithLastGood(migratedItems, cachedItems, badItemIds) { it.id }
                         }
                         if (isStale()) return@launch
                         storeFailure = withContext(Dispatchers.IO) {
@@ -1074,26 +1076,22 @@ class VaultFragment : Fragment() {
                 val cacheFailure: Exception? = storeFailure
                 allItems = visibleItems
                 filterItems()
-                val summary = buildString {
-                    append("Synced · ${visibleItems.size} items")
-                    if (migrated > 0) append(" · migrated $migrated legacy")
-                    if (migrationFailed > 0) append(" · $migrationFailed kept at v1")
-                    if (badItemIds.isNotEmpty()) append(" · ${badItemIds.size} not verified")
-                    if (migrationNote != null) append(" · $migrationNote")
-                    if (storageNote != null) append(" · $storageNote")
-                    roomCommit?.let { commit ->
-                        if (commit.conflicts.isNotEmpty()) append(" · ${commit.conflicts.size} in conflict")
-                        if (commit.awaitingReconciliation > 0) append(" · ${commit.awaitingReconciliation} awaiting server check")
-                    }
-                    if (pendingDeletions > 0) append(" · $pendingDeletions deletion(s) awaiting confirmation")
-                    if (cacheProblem != null) append(" · local cache rebuilt")
-                    if (cacheFailure != null) {
-                        append(" · local cache not saved")
-                        cacheFailure.message?.takeIf { it.isNotBlank() }?.let { append(": $it") }
-                    }
-                }
-                statusView?.setTextColor(if (cacheFailure != null) Palette.RED else Palette.MUTED)
-                statusView?.text = summary
+                val summary = SyncScreenPolicy.SyncSummary(
+                    visibleCount = visibleItems.size,
+                    migrated = migrated,
+                    migrationFailed = migrationFailed,
+                    unverified = badItemIds.size,
+                    migrationNote = migrationNote,
+                    storageNote = storageNote,
+                    conflicts = roomCommit?.conflicts?.size ?: 0,
+                    awaitingServerCheck = roomCommit?.awaitingReconciliation ?: 0,
+                    pendingDeletions = pendingDeletions,
+                    cacheRebuilt = cacheProblem != null,
+                    saveFailed = cacheFailure != null,
+                    saveFailureDetail = cacheFailure?.message,
+                )
+                statusView?.setTextColor(if (SyncScreenPolicy.summaryIsWarning(summary)) Palette.RED else Palette.MUTED)
+                statusView?.text = SyncScreenPolicy.summaryText(summary)
             } catch (exc: CancellationException) {
                 throw exc
             } catch (exc: Exception) {
@@ -1104,11 +1102,7 @@ class VaultFragment : Fragment() {
                 }
                 if (allItems.isNotEmpty()) {
                     statusView?.setTextColor(Palette.MUTED)
-                    statusView?.text = if (migrationNote != null) {
-                        "$migrationNote · offline · showing cached items"
-                    } else {
-                        "Offline · showing cached items"
-                    }
+                    statusView?.text = SyncScreenPolicy.offlineText(migrationNote)
                 } else {
                     statusView?.setTextColor(Palette.RED)
                     statusView?.text = if (cacheProblem != null) {
@@ -1278,33 +1272,26 @@ class VaultFragment : Fragment() {
         // Show exactly what Room now considers visible (pending deletes stay hidden).
         allItems = store.repository.eligibleVaultItems(mode.scope, operation.vaultKey)
         filterItems()
-        when (result) {
-            is VaultRepository.DurableDeleteResult.Deleted -> refreshItems()
-            is VaultRepository.DurableDeleteResult.ServerAcceptedPersistencePending -> {
-                // D-46: server accepted; local finalization is pending and will
-                // retry on the next sync. Do not claim the delete is complete.
-                statusView?.setTextColor(Palette.RED)
-                statusView?.text = "${result.message} It will retry on the next sync."
+        // Wording and severity of every outcome: ScreenFeedbackPolicy.forDelete (unit tested).
+        showFeedback(ScreenFeedbackPolicy.forDelete(result))
+    }
+
+    /** Render a [ScreenFeedback] decided by pure policy code. */
+    private fun showFeedback(feedback: ScreenFeedback) {
+        when (feedback) {
+            ScreenFeedback.Refresh -> refreshItems()
+            is ScreenFeedback.Toast -> {
+                android.widget.Toast.makeText(requireContext(), feedback.text, android.widget.Toast.LENGTH_LONG).show()
+                if (feedback.thenRefresh) refreshItems()
             }
-            is VaultRepository.DurableDeleteResult.LocalPersistencePending -> {
-                statusView?.setTextColor(Palette.RED)
-                statusView?.text = result.message
+            is ScreenFeedback.Status -> {
+                statusView?.setTextColor(if (feedback.warning) Palette.RED else Palette.MUTED)
+                statusView?.text = feedback.text
+                feedback.alsoToast?.let {
+                    android.widget.Toast.makeText(requireContext(), it, android.widget.Toast.LENGTH_LONG).show()
+                }
+                if (feedback.refresh) refreshItems()
             }
-            is VaultRepository.DurableDeleteResult.Rejected -> android.widget.Toast.makeText(
-                requireContext(),
-                "Not deleted: ${result.message}",
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
-            is VaultRepository.DurableDeleteResult.Pending -> {
-                statusView?.setTextColor(Palette.RED)
-                statusView?.text = "Delete sent but not confirmed (${result.message}). " +
-                    "The login stays hidden until the next sync confirms the outcome."
-            }
-            is VaultRepository.DurableDeleteResult.NotStarted -> android.widget.Toast.makeText(
-                requireContext(),
-                result.message,
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
         }
     }
 
