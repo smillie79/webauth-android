@@ -115,4 +115,41 @@ class D22SigningJournalTest {
         assertNull(VaultScopeIdentity.forSigning(null))
         assertNull(VaultScopeIdentity.forSigning("  "))
     }
+
+    @Test
+    fun outboxDeliveryFieldsAreReadFromResponse() {
+        val r = SignResponse.parse(
+            JSONObject()
+                .put("id", "doc-outbox")
+                .put("sha256", "ab12")
+                .put("verify_url", "https://v/3")
+                .put("emailed", JSONObject.NULL)
+                .put("delivery_state", "queued")
+                .put("delivery_id", "server-delivery-1")
+                .put("delivery_status", "queued")
+                .put("provider_message_id", "Q123"),
+        )
+        assertEquals("QUEUED", r.deliveryState)
+        assertEquals("server-delivery-1", r.deliveryId)
+        assertEquals("queued", r.deliveryStatus)
+        assertEquals("Q123", r.providerMessageId)
+        assertNull(r.emailed)
+        assertTrue(r.hasResult)
+    }
+
+    @Test
+    fun outcomeMessagesFollowOutboxDeliveryState() {
+        assertEquals(
+            "Signed. Your copy is queued for email; use Download if it doesn't arrive.",
+            au.com.webauth.data.SigningOutcomeMessages.signed(null, "QUEUED"),
+        )
+        assertEquals(
+            "Signed. Email delivery is uncertain; use Download.",
+            au.com.webauth.data.SigningOutcomeMessages.signed(null, "DELIVERY_UNKNOWN"),
+        )
+        assertEquals(
+            "Signed. Email delivery failed; use Download.",
+            au.com.webauth.data.SigningOutcomeMessages.signed(false, "FAILED"),
+        )
+    }
 }

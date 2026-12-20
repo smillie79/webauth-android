@@ -226,4 +226,94 @@ class D22SigningJournalInstrumentedTest {
         repo.forgetAccount(signingScope.accountId)
         assertTrue(repo.priorSignings(signingScope, doc).isEmpty())
     }
+
+    private fun queuedResponse(documentId: String = "doc-q") = JSONObject()
+        .put("id", documentId)
+        .put("sha256", "q-$documentId")
+        .put("verify_url", "https://verify/$documentId")
+        .put("emailed", JSONObject.NULL)
+        .put("delivery_state", "QUEUED")
+        .put("delivery_id", "srv-delivery-1")
+        .put("delivery_status", "queued")
+
+    @Test
+    fun outboxQueuedResponseIsRecordedAsSignedWithQueuedDelivery() = runBlocking {
+        val result = repo.signDocumentDurably(scope, doc, photo, "Deed.pdf", "") { _, _ -> queuedResponse() }
+        assertTrue(result is VaultRepository.DurableSignResult.Signed)
+        val op = only()
+        assertEquals(SigningState.SIGNED.name, op.signingState)
+        assertEquals(DeliveryState.QUEUED.name, op.deliveryState)
+        assertEquals("srv-delivery-1", op.deliveryId)
+        val attempt = repo.deliveryAttempts(op.operationId).single()
+        assertEquals("srv-delivery-1", attempt.deliveryId)
+        assertEquals(DeliveryState.QUEUED.name, attempt.state)
+        assertTrue(repo.priorSignings(scope, doc).single().definitelySigned)
+    }
+
+    @Test
+    fun d47ReconcilePendingOutboxDeliveryAdoptsAcceptanceWithoutResigning() = runBlocking {
+        var submits = 0
+        repo.signDocumentDurably(scope, doc, photo, "Deed.pdf", "") { _, _ ->
+            submits++
+            queuedResponse()
+        }
+        val opId = only().operationId
+        val acceptedResult = queuedResponse()
+            .put("emailed", true)
+            .put("delivery_state", "ACCEPTED")
+            .put("delivery_status", "emailed_attachment")
+        val unresolved = repo.reconcilePendingSignings(scope) { requested ->
+            assertEquals(opId, requested)
+            JSONObject()
+                .put("signing_state", "SIGNED")
+                .put("delivery_state", "ACCEPTED")
+                .put("delivery_id", "srv-delivery-1")
+                .put("provider_message_id", "Q999")
+                .put("result", acceptedResult)
+        }
+        assertEquals(0, unresolved)
+        assertEquals(1, submits)
+        val op = only()
+        assertEquals(SigningState.SIGNED.name, op.signingState)
+        assertEquals(DeliveryState.ACCEPTED.name, op.deliveryState)
+        assertEquals("srv-delivery-1", op.deliveryId)
+        assertEquals("Q999", op.providerMessageId)
+    }
+
+    @Test
+    fun d47ReconcileOutboxDeliveryUnknownStaysUnresolvedAndNeverResends() = runBlocking {
+        repo.signDocumentDurably(scope, doc, photo, "Deed.pdf", "") { _, _ -> queuedResponse() }
+        val unresolved = repo.reconcilePendingSignings(scope) {
+            JSONObject()
+                .put("signing_state", "SIGNED")
+                .put("delivery_state", "DELIVERY_UNKNOWN")
+                .put("delivery_id", "srv-delivery-1")
+                .put("result", queuedResponse().put("delivery_state", "DELIVERY_UNKNOWN"))
+        }
+        assertEquals(1, unresolved)
+        val op = only()
+        assertEquals(SigningState.SIGNED.name, op.signingState)
+        assertEquals(DeliveryState.DELIVERY_UNKNOWN.name, op.deliveryState)
+        assertEquals("srv-delivery-1", op.deliveryId)
+    }
+
+    @Test
+    fun deliveryReconciliationCannotRegressAcceptedToQueued() = runBlocking {
+        repo.signDocumentDurably(scope, doc, photo, "Deed.pdf", "") { _, _ ->
+            queuedResponse().put("emailed", true)
+                .put("delivery_state", "ACCEPTED")
+                .put("delivery_status", "emailed_attachment")
+        }
+        val opId = only().operationId
+        assertEquals(DeliveryState.ACCEPTED.name, only().deliveryState)
+        val result = repo.reconcileSigningDelivery(
+            opId,
+            JSONObject()
+                .put("signing_state", "SIGNED")
+                .put("delivery_state", "QUEUED")
+                .put("delivery_id", "srv-delivery-1"),
+        )
+        assertEquals(VaultRepository.StateUpdateResult.REJECTED_REGRESSION, result)
+        assertEquals(DeliveryState.ACCEPTED.name, only().deliveryState)
+    }
 }

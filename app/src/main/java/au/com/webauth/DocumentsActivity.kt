@@ -415,6 +415,9 @@ class DocumentsActivity : AppCompatActivity() {
             val delivery = when {
                 doc.deliveryStatus.startsWith("emailed") -> " · emailed"
                 doc.deliveryStatus == "email_failed" -> " · email failed"
+                doc.deliveryStatus == "queued" -> " · email queued"
+                doc.deliveryStatus == "sending" -> " · email sending"
+                doc.deliveryStatus == "delivery_unknown" -> " · email unconfirmed"
                 else -> ""
             } + if (doc.selfieCaptured) " · photo" else ""
             listHost.addView(context.card(R.drawable.ic_document, doc.title, "$status$delivery") {
@@ -1238,7 +1241,12 @@ class DocumentsActivity : AppCompatActivity() {
                 when (outcome) {
                     is VaultRepository.DurableSignResult.Signed -> {
                         // D-48: delivery wording depends strictly on the server evidence.
-                        toast(SigningOutcomeMessages.signed(outcome.response.emailed))
+                        toast(
+                            SigningOutcomeMessages.signed(
+                                outcome.response.emailed,
+                                outcome.response.deliveryState,
+                            ),
+                        )
                         refreshDocuments()
                     }
                     is VaultRepository.DurableSignResult.AcceptedWithoutResult -> {

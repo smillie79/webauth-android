@@ -1715,8 +1715,13 @@ class VaultRepository(
         val pending = db.signingOperationDao()
             .forScope(scope.accountId, scope.vaultId)
             .filter {
+                val delivery = runCatching { DeliveryState.valueOf(it.deliveryState) }.getOrNull()
                 it.signingState == SigningState.RECONCILIATION_REQUIRED.name ||
-                    it.signingState == SigningState.PROCESSING.name
+                    it.signingState == SigningState.PROCESSING.name ||
+                    (it.signingState == SigningState.SIGNED.name &&
+                        (delivery == DeliveryState.QUEUED ||
+                            delivery == DeliveryState.SENDING ||
+                            delivery == DeliveryState.DELIVERY_UNKNOWN))
             }
         var unresolved = 0
         for (op in pending) {
@@ -1733,18 +1738,45 @@ class VaultRepository(
             }
             val state = status.optString("signing_state")
                 .ifBlank { status.optString("state") }
-                .uppercase()
+                .uppercase(java.util.Locale.ROOT)
             when (state) {
                 "SIGNED" -> {
+                    val current = db.signingOperationDao().find(op.operationId)
                     val resultJson = status.optJSONObject("result")
-                    val response = if (resultJson != null) SignResponse.parse(resultJson) else SignResponse("", "", "", null)
-                    if (!response.hasResult) {
-                        unresolved++
-                    } else {
+                    val response = resultJson?.let { SignResponse.parse(it) }
+                    var signed = current?.signingState == SigningState.SIGNED.name
+                    if (response != null && response.hasResult) {
                         val updated = persistSigningOutcome(op.operationId, response)
-                        if (updated != StateUpdateResult.UPDATED && updated != StateUpdateResult.UNCHANGED) {
+                        if (updated == StateUpdateResult.UPDATED || updated == StateUpdateResult.UNCHANGED) {
+                            signed = true
+                        } else {
                             unresolved++
+                            continue
                         }
+                    }
+                    if (!signed) {
+                        unresolved++
+                        continue
+                    }
+                    if (pickStatusString(status, "delivery_state").isNotEmpty()) {
+                        val deliveryUpdate = reconcileSigningDelivery(op.operationId, status)
+                        if (deliveryUpdate != StateUpdateResult.UPDATED &&
+                            deliveryUpdate != StateUpdateResult.UNCHANGED
+                        ) {
+                            unresolved++
+                            continue
+                        }
+                    }
+                    val finalRow = db.signingOperationDao().find(op.operationId)
+                    val finalDelivery = finalRow?.deliveryState?.let {
+                        runCatching { DeliveryState.valueOf(it) }.getOrNull()
+                    }
+                    if (finalRow == null || finalRow.signingState != SigningState.SIGNED.name ||
+                        finalDelivery == DeliveryState.QUEUED ||
+                        finalDelivery == DeliveryState.SENDING ||
+                        finalDelivery == DeliveryState.DELIVERY_UNKNOWN
+                    ) {
+                        unresolved++
                     }
                 }
                 "FAILED", "REJECTED" -> {
@@ -1807,32 +1839,61 @@ class VaultRepository(
                             )
                         }
                         var deliveryUpdated = false
-                        val deliveryTarget = when (response.emailed) {
-                            true -> DeliveryState.ACCEPTED
-                            false -> DeliveryState.FAILED
-                            null -> null
-                        }
+                        val deliveryTarget = parseDeliveryState(response.deliveryState)
+                            ?: when (response.emailed) {
+                                true -> DeliveryState.ACCEPTED
+                                false -> DeliveryState.FAILED
+                                null -> null
+                            }
                         var deliveryAttemptId: String? = null
                         var deliveryReasonCode: String? = null
                         if (deliveryTarget != null) {
                             val currentDelivery = DeliveryState.valueOf(existing.deliveryState)
-                            val deliveryId = existing.deliveryId ?: "local-$operationId"
-                            if (existing.deliveryId != null && existing.deliveryId != deliveryId) {
+                            val incomingDeliveryId = response.deliveryId?.takeIf { it.isNotBlank() }
+                            val existingDeliveryId = existing.deliveryId
+                            val newAttemptAfterFailure =
+                                existingDeliveryId != null &&
+                                    incomingDeliveryId != null &&
+                                    incomingDeliveryId != existingDeliveryId &&
+                                    currentDelivery == DeliveryState.FAILED
+                            val deliveryId = when {
+                                existingDeliveryId != null &&
+                                    incomingDeliveryId != null &&
+                                    existingDeliveryId != incomingDeliveryId -> {
+                                    if (newAttemptAfterFailure) incomingDeliveryId
+                                    else return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                                }
+                                existingDeliveryId != null -> existingDeliveryId
+                                incomingDeliveryId != null -> incomingDeliveryId
+                                else -> "local-$operationId"
+                            }
+                            val incomingProvider = response.providerMessageId?.takeIf { it.isNotBlank() }
+                            if (existing.providerMessageId != null && incomingProvider != null &&
+                                existing.providerMessageId != incomingProvider
+                            ) {
                                 return@withTransaction StateUpdateResult.REJECTED_REGRESSION
                             }
-                            if (currentDelivery != deliveryTarget) {
-                                if (!DeliveryStateMachine.canTransition(currentDelivery, deliveryTarget)) {
-                                    return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            val providerId = existing.providerMessageId ?: incomingProvider
+                            val idChanged = existingDeliveryId != deliveryId
+                            val stateChanged = currentDelivery != deliveryTarget
+                            if (stateChanged && !newAttemptAfterFailure &&
+                                !DeliveryStateMachine.canTransition(currentDelivery, deliveryTarget)
+                            ) {
+                                return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                            }
+                            if (stateChanged) {
+                                deliveryReasonCode = when (deliveryTarget) {
+                                    DeliveryState.FAILED -> "server_reported_not_emailed"
+                                    DeliveryState.DELIVERY_UNKNOWN -> "server_reported_delivery_unknown"
+                                    else -> existing.reasonCode
                                 }
-                                deliveryReasonCode = if (deliveryTarget == DeliveryState.FAILED) {
-                                    "server_reported_not_emailed"
-                                } else {
-                                    existing.reasonCode
-                                }
+                            }
+                            if (stateChanged || idChanged || providerId != existing.providerMessageId) {
                                 row = row.copy(
                                     deliveryState = deliveryTarget.name,
                                     deliveryId = deliveryId,
-                                    reasonCode = deliveryReasonCode,
+                                    providerMessageId = providerId,
+                                    reasonCode = deliveryReasonCode ?: existing.reasonCode,
                                     updatedAt = now,
                                 )
                                 deliveryUpdated = true
@@ -1847,8 +1908,8 @@ class VaultRepository(
                                     operationId,
                                     deliveryAttemptId,
                                     deliveryTarget,
-                                    null,
-                                    deliveryReasonCode,
+                                    row.providerMessageId,
+                                    deliveryReasonCode ?: row.reasonCode,
                                     existing.reasonMessage,
                                     now,
                                 )
@@ -1863,6 +1924,114 @@ class VaultRepository(
             } catch (_: Exception) {
                 StateUpdateResult.PERSISTENCE_FAILED
             }
+        }
+    }
+
+    private fun parseDeliveryState(raw: String?): DeliveryState? {
+        val value = raw?.trim()?.uppercase(java.util.Locale.ROOT) ?: return null
+        if (value.isEmpty()) return null
+        return runCatching { DeliveryState.valueOf(value) }.getOrNull()
+    }
+
+    private fun pickStatusString(status: JSONObject, key: String): String {
+        for (source in listOfNotNull(status, status.optJSONObject("result"))) {
+            if (source.has(key) && !source.isNull(key)) {
+                val value = source.optString(key, "").trim()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return ""
+    }
+
+    /**
+     * Reconcile only the delivery axis from an authoritative signing-status
+     * response. Signing is already SIGNED and is never changed here. A new
+     * delivery ID is accepted only after a definitive FAILED outcome (a server
+     * retry started a new attempt); DELIVERY_UNKNOWN can only resolve to
+     * ACCEPTED or FAILED.
+     */
+    suspend fun reconcileSigningDelivery(
+        operationId: String,
+        status: JSONObject,
+    ): StateUpdateResult = withContext(Dispatchers.IO) {
+        val target = parseDeliveryState(pickStatusString(status, "delivery_state"))
+            ?: return@withContext StateUpdateResult.UNCHANGED
+        try {
+            mutex.withLock {
+                db.withTransaction {
+                    val existing = db.signingOperationDao().find(operationId)
+                        ?: return@withTransaction StateUpdateResult.NOT_FOUND
+                    if (existing.signingState != SigningState.SIGNED.name) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    val current = DeliveryState.valueOf(existing.deliveryState)
+                    val incomingDeliveryId = pickStatusString(status, "delivery_id")
+                        .ifBlank { null }
+                    val incomingProvider = pickStatusString(status, "provider_message_id")
+                        .ifBlank { null }
+                    val newAttemptAfterFailure =
+                        existing.deliveryId != null &&
+                            incomingDeliveryId != null &&
+                            incomingDeliveryId != existing.deliveryId &&
+                            current == DeliveryState.FAILED
+                    if (existing.deliveryId != null && incomingDeliveryId != null &&
+                        incomingDeliveryId != existing.deliveryId && !newAttemptAfterFailure
+                    ) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    if (existing.providerMessageId != null && incomingProvider != null &&
+                        existing.providerMessageId != incomingProvider
+                    ) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    val deliveryId = existing.deliveryId
+                        ?: incomingDeliveryId
+                        ?: if (target != DeliveryState.NOT_REQUESTED) "local-$operationId" else null
+                    val providerId = existing.providerMessageId ?: incomingProvider
+                    val stateChanged = current != target
+                    if (stateChanged && !newAttemptAfterFailure &&
+                        !DeliveryStateMachine.canTransition(current, target)
+                    ) {
+                        return@withTransaction StateUpdateResult.REJECTED_REGRESSION
+                    }
+                    val idChanged = existing.deliveryId != deliveryId
+                    val providerChanged = existing.providerMessageId != providerId
+                    if (!stateChanged && !idChanged && !providerChanged) {
+                        return@withTransaction StateUpdateResult.UNCHANGED
+                    }
+                    val reasonCode = when (target) {
+                        DeliveryState.FAILED -> "server_reported_delivery_failed"
+                        DeliveryState.DELIVERY_UNKNOWN -> "server_reported_delivery_unknown"
+                        else -> existing.reasonCode
+                    }
+                    val now = clock()
+                    val row = existing.copy(
+                        deliveryState = target.name,
+                        deliveryId = deliveryId,
+                        providerMessageId = providerId,
+                        reasonCode = reasonCode,
+                        updatedAt = now,
+                    )
+                    db.signingOperationDao().upsert(row)
+                    if (!deliveryId.isNullOrBlank()) {
+                        recordDeliveryAttempt(
+                            operationId,
+                            deliveryId,
+                            target,
+                            providerId,
+                            reasonCode,
+                            existing.reasonMessage,
+                            now,
+                        )
+                    }
+                    faults.beforeCommit("delivery_state")
+                    StateUpdateResult.UPDATED
+                }
+            }
+        } catch (exc: CancellationException) {
+            throw exc
+        } catch (_: Exception) {
+            StateUpdateResult.PERSISTENCE_FAILED
         }
     }
 

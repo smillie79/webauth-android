@@ -3,6 +3,7 @@ package au.com.webauth.data
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 /** SHA-256 of a file, streamed (documents and photos are never held whole in memory). */
 object FileDigest {
@@ -27,6 +28,11 @@ data class SignResponse(
     val verifyUrl: String,
     /** True/false if the server said whether it emailed; null if it did not say. */
     val emailed: Boolean?,
+    /** Server outbox delivery state (QUEUED/SENDING/ACCEPTED/DELIVERY_UNKNOWN/FAILED). */
+    val deliveryState: String? = null,
+    val deliveryId: String? = null,
+    val deliveryStatus: String = "",
+    val providerMessageId: String? = null,
 ) {
     /** completeSigning() needs all three; without them SIGNED cannot be recorded (D-17). */
     val hasResult: Boolean get() = documentId.isNotBlank() && resultHash.isNotBlank() && verifyUrl.isNotBlank()
@@ -50,7 +56,21 @@ data class SignResponse(
                 return ""
             }
             val emailed = if (json.has("emailed") && !json.isNull("emailed")) json.optBoolean("emailed", false) else null
-            return SignResponse(pick(ID_KEYS), pick(HASH_KEYS), pick(URL_KEYS), emailed)
+            val deliveryState = pick(listOf("delivery_state"))
+                .uppercase(Locale.ROOT)
+                .ifBlank { null }
+            val deliveryId = pick(listOf("delivery_id")).ifBlank { null }
+            val providerMessageId = pick(listOf("provider_message_id")).ifBlank { null }
+            return SignResponse(
+                documentId = pick(ID_KEYS),
+                resultHash = pick(HASH_KEYS),
+                verifyUrl = pick(URL_KEYS),
+                emailed = emailed,
+                deliveryState = deliveryState,
+                deliveryId = deliveryId,
+                deliveryStatus = pick(listOf("delivery_status")),
+                providerMessageId = providerMessageId,
+            )
         }
     }
 }
@@ -79,10 +99,20 @@ object SigningFailurePolicy {
 object SigningOutcomeMessages {
     const val ACCEPTED_AWAITING_CONFIRMATION = "Signing request accepted. Awaiting confirmation."
 
-    fun signed(emailed: Boolean?): String = when (emailed) {
-        true -> "Signed. A copy was emailed to you."
-        false -> "Signed. Email delivery failed; use Download."
-        null -> "Signed. Delivery status unavailable; use Download."
+    fun signed(emailed: Boolean?, deliveryState: String? = null): String {
+        val state = deliveryState?.uppercase(Locale.ROOT)
+        return when (state) {
+            "QUEUED", "SENDING" ->
+                "Signed. Your copy is queued for email; use Download if it doesn't arrive."
+            "ACCEPTED" -> "Signed. A copy was emailed to you."
+            "DELIVERY_UNKNOWN" -> "Signed. Email delivery is uncertain; use Download."
+            "FAILED" -> "Signed. Email delivery failed; use Download."
+            else -> when (emailed) {
+                true -> "Signed. A copy was emailed to you."
+                false -> "Signed. Email delivery failed; use Download."
+                null -> "Signed. Delivery status unavailable; use Download."
+            }
+        }
     }
 
     fun acceptedWithoutResult(): String = "$ACCEPTED_AWAITING_CONFIRMATION Refreshing your documents…"
