@@ -222,9 +222,11 @@ Every operation bound to authenticated account/vault; account change or vault ro
   `reconcileSigningDelivery` with monotonic state validation (new delivery ID accepted only after FAILED).
   `SigningOutcomeMessages.signed` maps queued/sending, accepted, delivery-unknown and failed evidence, and the
   document list labels queued/sending/unconfirmed delivery.
-- **Verification (2026-12-20):** 38 round-8 regression checks + 26 review-follow-up real-server checks pass on CT106.
+- **Verification (2026-12-20):** 38 round-8 regression checks + 27 review-follow-up real-server checks pass on CT106.
   Scripts/logs: `/root/webauth_round8_real_tests.py` (+ `.log`), `/root/webauth_round8_review_real_tests.py`
-  (+ `.log`). The review suite forces SMTP failure on a temporary docs instance with a separate DB, verifies signed
-  document/download/status/retry semantics, verifies provider-log reconciliation without resend, SIGKILLs the main
-  docs service after document commit and verifies SIGNED recovery, exercises startup/status PROCESSING reconciliation,
-  and proves S-2 stale-epoch retry ordering.
+  (+ `.log`). The review suite runs signing tests against temporary docs instances using a closed loopback SMTP port
+  or a loopback STARTTLS SMTP sink (no live email), forces SMTP failure with a separate DB, verifies signed
+  document/download/status/retry semantics, verifies provider-log reconciliation without resend, SIGKILLs the
+  temporary docs service after document commit and verifies SIGNED recovery, exercises startup/status PROCESSING
+  reconciliation, and proves S-2 stale-epoch retry ordering. The older regression script is guarded against
+  accidental live-email reruns.

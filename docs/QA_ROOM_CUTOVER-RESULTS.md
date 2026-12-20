@@ -148,3 +148,21 @@ release/AAB builds pass; coverage 38.5% line / 29.0% branch (39.1% instruction, 
   **40.4% line / 30.6% branch / 40.5% instruction / 44.6% method**.
 - Production remains HOLD pending a fresh review pass, physical-device hardware-biometric/API 26/end-to-end UI
   gates and D-42 component coverage floors. No tag, Play or `/source/` publication has been made.
+
+## Round 9 screen refactor verification (2026-12-20)
+
+- **Android:** 162 JVM unit tests pass (including 17 new `ScreenPolicyTest` tests for `SyncScreenPolicy`,
+  `ScreenFeedbackPolicy` and `DownloadRevisionPolicy`); 108 instrumentation tests pass on API 34 emulator with the
+  default cutover-on build and with `-PwebauthRoomCutover=false`. Added `r3PublicationRecordsSurviveVaultKeyRotation`,
+  proving account-scoped publication records and the D-26 supersede guard survive vault-scope cleanup after key rotation.
+- **Real server (CT106):** **27 review checks** pass via `/root/webauth_round8_review_real_tests.py` (log
+  `/root/webauth_round8_review_real_tests.log`). The script now runs every signing test against temporary docs
+  instances using either a closed loopback SMTP port or a loopback STARTTLS SMTP sink; it sends no live email and
+  generates no mail-gateway bounce notices. The **38 regression checks** passed earlier; that live-email script is now
+  guarded against accidental reruns. Existing bounce notifications were moved out of `ian@` and `admin@` INBOXes to
+  `Test-Bounces-20261220`.
+- **Build/quality:** `lintDebug` passes; debug APK, signed release APK and signed release AAB builds pass; combined
+  coverage **41.1% line / 32.0% branch / 41.3% instruction / 46.3% method**. The three policy classes are at 100% line
+  coverage. Production remains HOLD pending a fresh review pass, physical-device hardware-biometric/API 26/end-to-end
+  UI gates, further screen/activity coverage and D-42 component floors. No tag, Play or `/source/` publication has
+  been made.

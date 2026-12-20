@@ -482,4 +482,36 @@ class D22RoomPathInstrumentedTest {
         assertTrue(db.vaultItemDao().forScope(scope.accountId, scope.vaultId).isEmpty())
         assertDocumentRecordsGone("op-account")
     }
+
+    /** R-3: publication records use the account scope, so key rotation keeps the D-26 guard. */
+    @Test
+    fun r3PublicationRecordsSurviveVaultKeyRotation() = runBlocking {
+        val dir = File(context.cacheDir, "r3-${UUID.randomUUID()}").apply { mkdirs() }
+        try {
+            val file = File(dir, "doc.pdf")
+            val accountScope = VaultScopeIdentity.forSigning("d22@example.test")!!
+            assertEquals(
+                VaultRepository.PublicationResult.Published,
+                repo.publishDownloadedDocument(accountScope, "doc-r3", 3, 3, "digest-3", file.path) {
+                    file.writeText("revision-3")
+                },
+            )
+            // Key rotation forgets the old vault scopes, never the account's
+            // document publication record.
+            repo.forgetScope(scope)
+            repo.forgetScope(VaultScopeIdentity.forVault("d22@example.test", ByteArray(32) { 7 })!!)
+            val record = repo.publishedDocument(accountScope, "doc-r3")
+            assertTrue(record != null)
+            assertEquals(3, record!!.revision)
+            assertEquals(
+                VaultRepository.PublicationResult.Superseded,
+                repo.publishDownloadedDocument(accountScope, "doc-r3", 2, 2, "digest-2", file.path) {
+                    file.writeText("revision-2")
+                },
+            )
+            assertEquals(3, repo.publishedDocument(accountScope, "doc-r3")?.revision)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
