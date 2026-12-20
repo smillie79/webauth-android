@@ -706,6 +706,46 @@ class D22RoomPathInstrumentedTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun repositoryPublicationQueriesMissingRecordAndMissingFile() = runBlocking {
+        val accountScope = VaultScopeIdentity.forSigning("repo-query@example.test")!!
+        val dir = File(context.cacheDir, "repo-query-${UUID.randomUUID()}").apply { mkdirs() }
+        try {
+            val file = File(dir, "revision-1.pdf")
+            val digest = digestFor(dir, "revision-1")
+            assertEquals(
+                VaultRepository.PublicationResult.Published,
+                repo.publishDownloadedDocument(accountScope, "doc-query", 1, 1, digest, file.path) {
+                    file.writeText("revision-1")
+                },
+            )
+            assertEquals(1, repo.publishedDocuments(accountScope).size)
+            assertEquals(1, repo.publishedDocumentsForAccount(accountScope.accountId).size)
+            assertEquals(
+                VaultRepository.PublishedDocumentResolution.NotFound,
+                repo.resolvePublishedDocument(accountScope, "doc-absent"),
+            )
+            val missingPath = File(dir, "missing.pdf")
+            db.documentPublicationDao().upsert(
+                DocumentPublicationEntity(
+                    accountId = accountScope.accountId,
+                    vaultId = accountScope.vaultId,
+                    documentId = "doc-missing-file",
+                    revision = 1,
+                    contentDigest = digest,
+                    localPath = missingPath.path,
+                    updatedAt = 1L,
+                ),
+            )
+            val missing = repo.resolvePublishedDocument(accountScope, "doc-missing-file")
+            assertTrue(missing is VaultRepository.PublishedDocumentResolution.IntegrityFailure)
+            assertTrue((missing as VaultRepository.PublishedDocumentResolution.IntegrityFailure).reason.contains("missing"))
+            repo.clearAllForTests()
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
 
 /** In-memory SharedPreferences with injectable commit failure for D-56 tests. */

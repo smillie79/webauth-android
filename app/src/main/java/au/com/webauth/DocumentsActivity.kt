@@ -55,6 +55,7 @@ import au.com.webauth.data.PriorSigning
 import au.com.webauth.data.SigningOutcomeMessages
 import au.com.webauth.data.VaultRepository
 import au.com.webauth.data.VaultStore
+import au.com.webauth.ui.DocumentScreenText
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -507,27 +508,7 @@ class DocumentsActivity : AppCompatActivity() {
             return
         }
         shares.forEach { share ->
-            val who = when (share.shareType) {
-                "privileged" -> if (share.claimedBy.isNotBlank()) {
-                    "claimed by ${share.claimedBy}"
-                } else {
-                    "waiting for recipient scan"
-                }
-                "anonymous" -> "anonymous access"
-                else -> share.recipientEmail.ifBlank { "email link" }
-            }
-            val subtitle = buildString {
-                appendLine("${share.shareLabel} · $who")
-                if (share.register == "legal" && share.senderNote.isNotBlank()) {
-                    val shortNote = if (share.senderNote.length > 140) {
-                        share.senderNote.take(140) + "…"
-                    } else {
-                        share.senderNote
-                    }
-                    appendLine("Description: $shortNote")
-                }
-                append("${shareStateLabel(share)} · ${share.downloadCount}/${share.maxDownloads} downloads · ${shortDate(share.createdAt)}")
-            }
+            val subtitle = DocumentScreenText.shareSubtitle(share)
             shareListHost.addView(context.card(
                 if (share.register == "anonymous") R.drawable.ic_qr_code else R.drawable.ic_share,
                 share.documentTitle.ifBlank { "Document" },
@@ -538,14 +519,7 @@ class DocumentsActivity : AppCompatActivity() {
         }
     }
 
-    private fun shareStateLabel(share: DocumentShare): String = when (share.state) {
-        "active" -> "Active"
-        "revoked" -> "Revoked"
-        "expired" -> "Expired"
-        "limit_reached" -> "Download limit reached"
-        "unavailable" -> "File unavailable"
-        else -> share.state.ifBlank { "Unavailable" }
-    }
+    private fun shareStateLabel(share: DocumentShare): String = DocumentScreenText.shareStateLabel(share)
 
     private fun showShareRegister(share: DocumentShare) {
         val token = token() ?: return
@@ -568,78 +542,12 @@ class DocumentsActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildShareRegisterText(share: DocumentShare, events: JSONArray): String {
-        val lines = mutableListOf<String>()
-        lines += share.documentTitle.ifBlank { "Document" }
-        lines += ""
-        lines += "Register: ${share.registerLabel}"
-        lines += "Type: ${share.shareLabel}"
-        lines += "Shared by: ${share.ownerEmail.ifBlank { prefs.email.orEmpty() }}"
-        lines += "Created: ${shortDate(share.createdAt)}"
-        lines += "Expires: ${shortDate(share.expiresAt)}"
-        lines += "Status: ${shareStateLabel(share)}"
-        when (share.shareType) {
-            "privileged" -> if (share.claimedBy.isNotBlank()) {
-                val claim = buildString {
-                    append("Recipient: ${share.claimedBy}")
-                    if (share.claimedAt != null) append(" — claimed ${shortDate(share.claimedAt)}")
-                    if (share.claimedDevice.isNotBlank()) append(" (${share.claimedDevice})")
-                }
-                lines += claim
-            } else {
-                lines += "Recipient: waiting for the first WebAuth account to claim"
-            }
-            "anonymous" -> lines += "Recipient: Anonymous (identity not recorded)"
-            else -> if (share.recipientEmail.isNotBlank()) lines += "Recipient: ${share.recipientEmail}"
-        }
-        lines += "Downloads: ${share.downloadCount} of ${share.maxDownloads}"
-        if (share.senderNote.isNotBlank()) {
-            lines += if (share.register == "legal") {
-                "Legal description: ${share.senderNote}"
-            } else {
-                "Note: ${share.senderNote}"
-            }
-        } else if (share.register == "legal") {
-            lines += "Legal description: not provided"
-        }
-        lines += ""
-        lines += "Activity register:"
-        if (events.length() == 0) {
-            lines += "• No activity recorded yet."
-        }
-        val limit = minOf(events.length(), 50)
-        for (index in 0 until limit) {
-            val event = events.optJSONObject(index) ?: continue
-            val whenText = shortDate(event.optString("accessed_at").ifBlank { null })
-            val who = event.optString("email").let { if (it.equals("anonymous", ignoreCase = true)) "Anonymous" else it }
-            val device = eventDevice(event)
-            val line = buildString {
-                append("• $whenText — ${eventLabel(event.optString("action"))}")
-                if (who.isNotBlank()) append(" — $who")
-                if (device.isNotBlank()) append(" ($device)")
-            }
-            lines += line
-        }
-        return lines.joinToString("\n")
-    }
+    private fun buildShareRegisterText(share: DocumentShare, events: JSONArray): String =
+        DocumentScreenText.buildShareRegisterText(share, events, prefs.email.orEmpty())
 
-    private fun eventLabel(action: String): String = when (action) {
-        "share_created" -> "Shared"
-        "share_scanned" -> "Scanned"
-        "share_claimed" -> "Claimed"
-        "share_download" -> "Downloaded"
-        "share_denied" -> "Access denied"
-        "share_revoked" -> "Revoked"
-        "share_code_sent" -> "Email code sent"
-        "share_code_failed" -> "Email code failed"
-        else -> action.ifBlank { "Event" }.replace('_', ' ')
-    }
+    private fun eventLabel(action: String): String = DocumentScreenText.eventLabel(action)
 
-    private fun eventDevice(event: JSONObject): String {
-        val note = event.optString("event_note")
-        val device = Regex("device=([^;]+)").find(note)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-        return if (device.isBlank() || device.equals("unknown", ignoreCase = true)) "" else device
-    }
+    private fun eventDevice(event: JSONObject): String = DocumentScreenText.eventDevice(event)
 
     private fun confirmRevokeShare(share: DocumentShare) {
         AlertDialog.Builder(this)
@@ -952,37 +860,9 @@ class DocumentsActivity : AppCompatActivity() {
         val canClaim = result.optBoolean("can_claim", false)
         val claimedByYou = result.optBoolean("claimed_by_you", false)
         val title = share.documentTitle.ifBlank { docJson.optString("title").ifBlank { "Shared document" } }
-        val body = buildString {
-            appendLine(title)
-            appendLine()
-            appendLine("From: ${owner.ifBlank { "WebAuth user" }}")
-            appendLine("Type: ${share.shareLabel}")
-            appendLine("Expires: ${shortDate(share.expiresAt)}")
-            appendLine("Downloads remaining: ${share.remainingDownloads} of ${share.maxDownloads}")
-            if (share.senderNote.isNotBlank()) {
-                appendLine(
-                    if (share.shareType == "privileged") "Legal description: ${share.senderNote}"
-                    else "Note: ${share.senderNote}"
-                )
-            }
-            appendLine()
-            when (share.shareType) {
-                "privileged" -> when {
-                    canClaim -> append(
-                        "Accepting this privileged legal share binds it to ${prefs.email.orEmpty()} " +
-                            "and records the claim time and device. Only this account can then download it."
-                    )
-                    claimedByYou -> append("This privileged legal share is already claimed by your account.")
-                    else -> append(
-                        "This privileged legal share is claimed by ${share.claimedBy.ifBlank { "another account" }}."
-                    )
-                }
-                "anonymous" -> append(
-                    "This anonymous share can be opened by anyone holding the QR until it expires or reaches the limit. Access is recorded as Anonymous."
-                )
-                else -> append("This QR is not a WebAuth share.")
-            }
-        }
+        val body = DocumentScreenText.incomingShareBody(
+            share, owner, canClaim, claimedByYou, title, prefs.email.orEmpty(),
+        )
         val builder = AlertDialog.Builder(this)
             .setTitle(if (share.shareType == "privileged") "Privileged legal share" else "Anonymous share")
             .setMessage(body)
@@ -1354,27 +1234,7 @@ class DocumentsActivity : AppCompatActivity() {
                 val result = withContext(Dispatchers.IO) { VaultApi.verifyDocument(token, doc.id) }
                 val events = withContext(Dispatchers.IO) { VaultApi.documentEvents(token, doc.id) }
                 statusView.text = ""
-                val checks = result.optJSONObject("checks")
-                val body = buildString {
-                    appendLine(doc.title)
-                    appendLine()
-                    appendLine(if (checks?.optBoolean("pades_valid") == true) "PAdES signature: valid" else "PAdES signature: invalid")
-                    appendLine(if (checks?.optBoolean("hash_match") == true) "Document hash: unchanged" else "Document hash: mismatch")
-                    appendLine(doc.signatureLevel)
-                    if (doc.selfieCaptured) appendLine("Signing photo: captured")
-                    checks?.optString("signature_time")?.takeIf { it.isNotBlank() }?.let { appendLine("Signed: $it") }
-                    appendLine()
-                    appendLine("Recent activity:")
-                    val shown = minOf(events.length(), 5)
-                    for (index in 0 until shown) {
-                        val event = events.optJSONObject(index) ?: continue
-                        val action = event.optString("action").ifBlank { "event" }
-                        val whenText = event.optString("accessed_at").replace('T', ' ').take(16)
-                        appendLine("• $action — $whenText")
-                    }
-                    appendLine()
-                    append("QR/link: ${doc.verifyUrl}")
-                }
+                val body = DocumentScreenText.documentVerificationBody(doc, result, events)
                 val actions = LinearLayout(this@DocumentsActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(20), 0, dp(20), 0)
@@ -1508,25 +1368,8 @@ class DocumentsActivity : AppCompatActivity() {
     }
 
     private fun showShareCreated(result: JSONObject) {
-        val share = result.optJSONObject("share")
         val url = result.optString("url")
-        val recipient = share?.optString("recipient_email").orEmpty()
-        val expires = share?.optString("expires_at").orEmpty()
-        val maxDownloads = share?.optInt("max_downloads", 0) ?: 0
-        val sent = result.optBoolean("email_sent", false)
-        val emailError = result.optString("email_error").orEmpty()
-        val message = buildString {
-            if (sent) {
-                appendLine("The link and one-time code were emailed to $recipient.")
-            } else {
-                appendLine("The link was created, but the email could not be sent.")
-                if (emailError.isNotBlank()) appendLine(emailError)
-            }
-            appendLine()
-            appendLine(url)
-            appendLine()
-            append("Expires $expires · $maxDownloads download(s).")
-        }
+        val message = DocumentScreenText.shareCreatedMessage(result)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(4), dp(20), 0)

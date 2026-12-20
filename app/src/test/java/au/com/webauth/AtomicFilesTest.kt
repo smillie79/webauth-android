@@ -1,6 +1,7 @@
 package au.com.webauth
 
 import au.com.webauth.io.AtomicFiles
+import au.com.webauth.io.AtomicReplaceUnavailableException
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -10,6 +11,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.util.UUID
 
 class AtomicFilesTest {
@@ -141,6 +143,69 @@ class AtomicFilesTest {
         )
         assertEquals(0, deleted)
         assertTrue(active.exists())
+    }
+
+    @Test
+    fun parentlessAndUncreatableDestinationsFailBeforeWriting() {
+        val parentless = runCatching {
+            AtomicFiles.writeAtomically(File("/")) { }
+        }.exceptionOrNull()
+        assertTrue(parentless is IOException)
+
+        val uncreatable = File("/dev/null/webauth-${UUID.randomUUID()}/target.pdf")
+        val directoryError = runCatching {
+            AtomicFiles.writeAtomically(uncreatable) { }
+        }.exceptionOrNull()
+        assertTrue(directoryError is IOException)
+        assertTrue(directoryError!!.message.orEmpty().contains("destination directory"))
+    }
+
+    @Test
+    fun moveFailurePreservesExistingDestinationAndCleansTemp() {
+        directory.mkdirs()
+        val targetDir = File(directory, "existing-target").apply { mkdirs() }
+        val keeper = File(targetDir, "keep.txt").apply { writeText("keep") }
+        val error = runCatching {
+            AtomicFiles.writeAtomically(targetDir) { out -> out.write("new".toByteArray()) }
+        }.exceptionOrNull()
+        assertTrue("expected atomic replacement failure, got $error", error is AtomicReplaceUnavailableException)
+        assertTrue(keeper.exists())
+        assertEquals("keep", keeper.readText())
+        assertFalse(directory.listFiles()!!.any { it.name.endsWith(".tmp") })
+    }
+
+    @Test
+    fun moveAtomicallyClassifiesUnsupportedAndIoFailures() {
+        val temp = File(directory.apply { mkdirs() }, "temp.tmp").apply { writeText("x") }
+        val target = File(directory, "target.pdf")
+        val unsupported = runCatching {
+            AtomicFiles.moveAtomically(temp, target) { _, _ ->
+                throw AtomicMoveNotSupportedException(null, null, "simulated")
+            }
+        }.exceptionOrNull()
+        assertTrue(unsupported is AtomicReplaceUnavailableException)
+        assertTrue(unsupported!!.message.orEmpty().contains("not supported"))
+
+        val failed = runCatching {
+            AtomicFiles.moveAtomically(temp, target) { _, _ ->
+                throw IOException("simulated move failure")
+            }
+        }.exceptionOrNull()
+        assertTrue(failed is AtomicReplaceUnavailableException)
+        assertTrue(failed!!.message.orEmpty().contains("failed"))
+    }
+
+    @Test
+    fun cleanupIgnoresNonDirectoryAndUsesDefaultProtectedPaths() {
+        assertEquals(0, AtomicFiles.cleanupStaleTemps(File(directory, "missing"), 10_000L, 1_000L))
+        directory.mkdirs()
+        val now = 10_000_000_000L
+        val stale = File(directory, "default-protected.tmp").apply {
+            writeText("stale")
+            setLastModified(now - 10_000L)
+        }
+        assertEquals(1, AtomicFiles.cleanupStaleTemps(directory, now, 1_000L))
+        assertFalse(stale.exists())
     }
 
     private fun atomicWrite(file: File, bytes: ByteArray) {

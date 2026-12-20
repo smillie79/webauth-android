@@ -118,51 +118,9 @@ class VaultFragment : Fragment() {
     private fun showPair() {
         state = State.PAIR
         val context = requireContext()
-        val scroll = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
-        val column = context.contentColumn()
-        scroll.addView(column)
-
-        column.addView(context.brandHeaderCentered(logoSizeDp = 84))
-        column.addView(context.text("Pair this device", 25f, Palette.PARCHMENT, bold = true, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(18) }
-        })
-        column.addView(context.text(
-            "Enter the 8-character code from another WebAuth device. " +
-                "New here? Request a code at admin@webauth.com.au.",
-            14f,
-            Palette.SLATE,
-            gravity = Gravity.CENTER,
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(8) }
-        })
-        column.addView(context.primaryButton("Pair New Device", R.drawable.ic_qr_code) {
+        VaultAuthScreens.showPair(context, stateHost) {
             startActivity(Intent(context, PairDeviceActivity::class.java))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(24) }
-        })
-        column.addView(context.text(
-            "This code can be used once and will expire shortly.",
-            12f,
-            Palette.MUTED,
-            gravity = Gravity.CENTER,
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(12) }
-        })
-
-        stateHost.removeAllViews()
-        stateHost.addView(scroll)
+        }
     }
 
     private fun loadAccount() {
@@ -281,64 +239,9 @@ class VaultFragment : Fragment() {
 
     private fun showCreate() {
         state = State.CREATE
-        val context = requireContext()
-        val scroll = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
-        val column = context.contentColumn()
-        scroll.addView(column)
-
-        column.addView(context.brandHeaderCentered(logoSizeDp = 72))
-        column.addView(context.text("Create your vault", 25f, Palette.PARCHMENT, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(14) }
-        })
-        val email = prefs.email.orEmpty()
-        if (email.isNotBlank()) {
-            column.addView(context.text(email, 13f, Palette.GOLD).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = context.dp(4) }
-            })
+        VaultAuthScreens.showCreate(requireContext(), stateHost, prefs.email.orEmpty()) { passphrase, status ->
+            createVault(passphrase, status)
         }
-        column.addView(context.text(
-            "Choose a long master passphrase. It never leaves this device. Write it down; there is no server reset yet.",
-            13f,
-            Palette.SLATE,
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(8) }
-        })
-
-        val (passContainer, passField) = context.field("Master passphrase", "At least 12 characters", password = true)
-        column.addView(passContainer)
-        val (confirmContainer, confirmField) = context.field("Confirm master passphrase", "Repeat the passphrase", password = true)
-        column.addView(confirmContainer)
-
-        val status = context.text("", 13f, Palette.RED)
-        val create = context.primaryButton("Create Vault", R.drawable.ic_lock) {
-            val first = passField.text?.toString().orEmpty()
-            val second = confirmField.text?.toString().orEmpty()
-            when {
-                first.length < 12 -> status.text = "Use at least 12 characters."
-                first != second -> status.text = "The passphrases do not match."
-                else -> createVault(first, status)
-            }
-        }
-        create.tag = "create_button"
-        column.addView(create)
-        column.addView(status.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(8) }
-        })
-
-        stateHost.removeAllViews()
-        stateHost.addView(scroll)
     }
 
     private fun createVault(passphrase: String, status: TextView) {
@@ -399,107 +302,18 @@ class VaultFragment : Fragment() {
     private fun showUnlock(statusMessage: String? = null) {
         state = State.UNLOCK
         val context = requireContext()
-        val scroll = ScrollView(context).apply { isFillViewport = true; clipToPadding = false }
-        val column = context.contentColumn()
-        scroll.addView(column)
-
-        column.addView(context.brandHeaderCentered(logoSizeDp = 86))
-        column.addView(context.text("Unlock Your Vault", 25f, Palette.PARCHMENT, bold = true, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(14) }
-        })
-        column.addView(context.text(prefs.email.orEmpty(), 13f, Palette.GOLD, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(4) }
-        })
-
-        val (passContainer, passField) = context.field("Master passphrase", "Your master passphrase", password = true)
-        passContainer.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = context.dp(14) }
-        passField.imeOptions = EditorInfo.IME_ACTION_DONE
-        passField.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_DONE) {
-                unlock(passField.text?.toString().orEmpty(), passField)
-                true
-            } else false
-        }
-        column.addView(passContainer)
-
-        val status = context.text(statusMessage.orEmpty(), 13f, Palette.RED, gravity = Gravity.CENTER).apply {
-            tag = "unlock_status"
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(8) }
-        }
-        val unlockButton = context.primaryButton("Unlock", R.drawable.ic_lock_open) {
-            unlock(passField.text?.toString().orEmpty(), passField)
-        }
-        unlockButton.tag = "unlock_button"
-        column.addView(unlockButton)
-        column.addView(status)
-
-        column.addView(context.text("Or use biometric after first unlock", 12f, Palette.MUTED, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(14) }
-        })
-
-        val fingerprint = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            isClickable = true
-            isFocusable = true
-            setPadding(0, context.dp(12), 0, context.dp(12))
-        }
-        fingerprint.addView(context.icon(R.drawable.ic_fingerprint, 54, Palette.GOLD))
-        fingerprint.addView(context.text("Use Fingerprint", 18f, Palette.PARCHMENT, bold = true, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(6) }
-        })
         val biometricReady = prefs.biometricEnabled && BiometricVault.available(context)
-        if (!biometricReady) {
-            fingerprint.alpha = 0.55f
-        }
-        fingerprint.setOnClickListener {
-            if (biometricReady) {
-                unlockWithBiometrics(status)
-            } else {
-                status.setTextColor(Palette.SLATE)
-                status.text = "Unlock with your passphrase first to enable biometric unlock."
-            }
-        }
-        column.addView(fingerprint)
-
-        column.addView(context.divider())
-        column.addView(context.textLink("Recovery Kit", Palette.PARCHMENT) {
-            startActivity(Intent(context, RecoveryKitActivity::class.java))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        })
-        column.addView(context.textLink("Recover with recovery code", Palette.GOLD) {
-            startActivity(Intent(context, RecoverVaultActivity::class.java))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(2) }
-        })
-
-        stateHost.removeAllViews()
-        stateHost.addView(scroll)
+        VaultAuthScreens.showUnlock(
+            context = context,
+            host = stateHost,
+            email = prefs.email.orEmpty(),
+            statusMessage = statusMessage,
+            biometricReady = biometricReady,
+            onUnlock = { passphrase, field -> unlock(passphrase, field) },
+            onBiometric = { status -> unlockWithBiometrics(status) },
+            onRecoveryKit = { startActivity(Intent(context, RecoveryKitActivity::class.java)) },
+            onRecoverWithCode = { startActivity(Intent(context, RecoverVaultActivity::class.java)) },
+        )
     }
 
     private fun unlock(passphrase: String, passField: EditText) {
@@ -632,116 +446,20 @@ class VaultFragment : Fragment() {
             return
         }
         state = State.VAULT
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(context.dp(20), context.dp(8), context.dp(20), 0)
-        }
-
-        val header = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = context.dp(56)
-        }
-        header.addView(context.text("Password Vault", 22f, Palette.PARCHMENT, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        header.addView(context.textLink("Lock", Palette.SLATE) {
-            lockVault()
-        })
-        root.addView(header)
-
-        val searchRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(4); bottomMargin = context.dp(10) }
-        }
-        val search = EditText(context).apply {
-            hint = "Search logins..."
-            setHintTextColor(Palette.MUTED)
-            setTextColor(Palette.PARCHMENT)
-            textSize = 15f
-            setSingleLine(true)
-            background = ContextCompat.getDrawable(context, R.drawable.bg_input)
-            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
-            compoundDrawablePadding = context.dp(10)
-            setCompoundDrawableTintList(ColorStateList.valueOf(Palette.SLATE))
-            layoutParams = LinearLayout.LayoutParams(0, context.dp(50), 1f)
-        }
-        searchField = search
-        searchRow.addView(search)
-        val add = ImageButton(context).apply {
-            setImageResource(R.drawable.ic_add)
-            imageTintList = ColorStateList.valueOf(Palette.NAVY)
-            background = ContextCompat.getDrawable(context, R.drawable.bg_gold_button)
-            contentDescription = "Add login"
-            setPadding(context.dp(13), context.dp(13), context.dp(13), context.dp(13))
-            layoutParams = LinearLayout.LayoutParams(context.dp(50), context.dp(50)).apply {
-                marginStart = context.dp(10)
-            }
-            setOnClickListener {
-                startActivity(Intent(context, EditItemActivity::class.java))
-            }
-        }
-        searchRow.addView(add)
-        root.addView(searchRow)
-
-        val listFrame = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            )
-        }
-        val recycler = RecyclerView(context).apply {
-            layoutManager = LinearLayoutManager(context)
-            overScrollMode = View.OVER_SCROLL_NEVER
-            clipToPadding = false
-            setPadding(0, 0, 0, context.dp(20))
-        }
-        val itemAdapter = VaultItemAdapter(
-            onClick = { item -> startActivity(EditItemActivity.intent(context, item)) },
-            onMenu = { anchor, item -> showItemMenu(anchor, item) },
+        val lobby = VaultLobbyScreen.build(
+            context = context,
+            onLock = { lockVault() },
+            onAdd = { startActivity(Intent(context, EditItemActivity::class.java)) },
+            onItemClick = { item -> startActivity(EditItemActivity.intent(context, item)) },
+            onItemMenu = { anchor, item -> showItemMenu(anchor, item) },
+            onSearchChanged = { filterItems() },
         )
-        adapter = itemAdapter
-        recycler.adapter = itemAdapter
-        listFrame.addView(recycler, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        ))
-        val empty = context.text(
-            "No passwords yet.\nTap + to add your first login.",
-            14f,
-            Palette.SLATE,
-            gravity = Gravity.CENTER,
-        ).apply {
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER,
-            )
-        }
-        emptyView = empty
-        listFrame.addView(empty)
-        root.addView(listFrame)
-
-        val status = context.text("", 12f, Palette.MUTED, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = context.dp(4) }
-        }
-        statusView = status
-        root.addView(status)
-
-        search.doAfterTextChanged { filterItems() }
-
+        searchField = lobby.searchField
+        adapter = lobby.adapter
+        emptyView = lobby.emptyView
+        statusView = lobby.statusView
         stateHost.removeAllViews()
-        stateHost.addView(root)
+        stateHost.addView(lobby.root)
         // Cache decryption runs on Dispatchers.IO inside refreshItems().
         allItems = emptyList()
         filterItems()
@@ -1431,49 +1149,13 @@ class VaultFragment : Fragment() {
     // ----------------------------------------------------------------- helpers
 
     private fun showLoading(message: String) {
-        val context = requireContext()
-        val column = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(context.dp(24), context.dp(24), context.dp(24), context.dp(24))
-        }
-        column.addView(ProgressBar(context))
-        column.addView(context.text(message, 14f, Palette.SLATE, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(14) }
-        })
-        stateHost.removeAllViews()
-        stateHost.addView(column, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        ))
+        VaultStatusScreens.showLoading(requireContext(), stateHost, message)
     }
 
     private fun showError(message: String, retry: Boolean) {
-        val context = requireContext()
-        val column = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(context.dp(28), context.dp(28), context.dp(28), context.dp(28))
-        }
-        column.addView(context.icon(R.drawable.ic_info, 44, Palette.GOLD))
-        column.addView(context.text(message, 14f, Palette.SLATE, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(14) }
-        })
-        if (retry) {
-            column.addView(context.primaryButton("Retry", R.drawable.ic_refresh) { loadAccount() })
-        }
-        stateHost.removeAllViews()
-        stateHost.addView(column, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        ))
+        VaultStatusScreens.showError(requireContext(), stateHost, message, retry) { loadAccount() }
     }
+
     /**
      * D-50/D-51 recovery screen: shown when the local database or its storage
      * authority record cannot be read. No writes are attempted from here, and
@@ -1482,52 +1164,15 @@ class VaultFragment : Fragment() {
     private fun showStorageRecovery() {
         if (!isAdded) return
         state = State.RECOVERY
-        val context = requireContext()
-        val column = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(context.dp(28), context.dp(28), context.dp(28), context.dp(28))
-        }
-        column.addView(context.icon(R.drawable.ic_info, 44, Palette.GOLD))
-        column.addView(context.text("Local storage unavailable", 20f, Palette.PARCHMENT, bold = true, gravity = Gravity.CENTER).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(14) }
-        })
-        column.addView(context.text(
-            "WebAuth could not read its local vault database, so it has stopped rather than " +
-                "write to an old local store. Your server vault has not been changed. Retry after " +
-                "unlocking, or lock and unlock again.",
-            14f,
-            Palette.SLATE,
-            gravity = Gravity.CENTER,
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(10) }
-        })
-        column.addView(context.primaryButton("Retry", R.drawable.ic_refresh) { loadAccount() }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(22) }
-        })
-        column.addView(context.textLink("Lock vault", Palette.SLATE) {
-            lockVault()
-            showUnlock()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = context.dp(14) }
-        })
-        stateHost.removeAllViews()
-        stateHost.addView(column, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        ))
+        VaultStatusScreens.showStorageRecovery(
+            context = requireContext(),
+            host = stateHost,
+            onRetry = { loadAccount() },
+            onLock = {
+                lockVault()
+                showUnlock()
+            },
+        )
     }
 
     override fun onDestroyView() {

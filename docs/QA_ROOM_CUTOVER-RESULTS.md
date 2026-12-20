@@ -196,3 +196,33 @@ release/AAB builds pass; coverage 38.5% line / 29.0% branch (39.1% instruction, 
   **41.3% line / 32.6% branch / 41.6% instruction / 46.6% method**.
 - **Server/real-server:** unchanged from round 10 (28 safe review checks + 38 regression checks; zero new bounces).
 - Production remains HOLD; no tag, Play or `/source/` publication.
+
+## D-42 coverage floors, API matrix and S24 E2E verification (2026-12-20)
+
+- **Android tests:** 167 JVM unit tests pass; 135 instrumentation tests pass on API 34 (default and
+  `-PwebauthRoomCutover=false`), API 36 (default) and API 26 (default and kill-switch). API 26 exposed a test-only
+  `ByteArrayOutputStream.toString(Charset)` call in `LocalHttpServer`; replaced with `String(toByteArray(), charset)`.
+- **Screen split and coverage:** `DocumentScreenText`, `VaultAuthScreens`, `VaultLobbyScreen` and
+  `VaultStatusScreens` extracted from the two large screens. Combined JaCoCo coverage is **61.3% line / 47.7% branch /
+  61.3% instruction / 62.6% method**. All D-42 component floors pass via `scripts/coverage-floors.py` (VaultRepository
+  90.5%, deletion journal 98.7%, atomic replacement 100%, signing coordinator 97.8%, error classification 100%, sync
+  controller 94.3%, DocumentsActivity 79.7%, VaultFragment 87.0%, aggregate 61.1% line on the floor script).
+- **S24 physical E2E (Android 17, SM-S928B):** run against an isolated signed release build (`au.com.webauth.e2e`,
+  same source and certificate) because the S24's Play-installed production app (1.13.1 (62)) is signed by Google Play
+  App Signing and cannot be replaced in place by the local upload key without uninstalling and erasing pairing data.
+  The production app was left untouched. Passed: one-time code pairing, vault creation, Room cutover, login
+  add/search/delete, fingerprint enable + biometric unlock, passphrase unlock, PDF upload/sign with selfie capture,
+  PAdES/hash verification, signed PDF download, privileged legal QR share create/register/revoke, and account
+  deletion returning to Pair. Email delivery failure was expected for the QA address (no mailbox). The public
+  verify link returned HTTP 200 in headless Chromium; web magic-link sign-in was not exercised.
+- **Release/offline/residue smoke:** signed R8-minified release APK installed on API 34 emulator and launched in
+  airplane mode; Home and Vault/Pair rendered, More → About showed `Version 1.13.3 (64)`, no crash, and the release
+  cache held only `oat_primary` (no temp/signed-document residue).
+- **Server D-58:** S24 account deletion exposed a `DELETE /v1/account` 500 from `FOREIGN KEY constraint failed` when
+  `vault_operations` existed. Fixed on CT106 (`app.py`, backup `/root/webauth-round11-backup-20261220/`) by deleting
+  `push_tokens`, hint-linked `device_link_codes`, `browser_hints`, `vault_operations` and existing dependants in
+  FK-safe order; added `AccountDeletionForeignKeyTest` and corrected a pre-existing `TombstoneTest` call. Server suite:
+  55 run / 54 pass / 1 skipped. QA rows were removed from `webauth-docs` with a backup; cross-service deletion
+  propagation remains open.
+- Production remains **HOLD**: no tag, Play or `/source/` publication. Remaining gates: fresh external review
+  sign-off, Play-signed upgrade smoke, web mailbox/magic-link E2E and docs-service deletion propagation.

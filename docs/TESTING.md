@@ -9,6 +9,7 @@ This page records what is tested, how it is run, and what is still missing. It i
 | JVM unit tests | `./gradlew testDebugUnitTest` | `app/src/test/` |
 | Android lint | `./gradlew lintDebug` | Android lint report |
 | Coverage report | `./gradlew jacocoTestReport` | `app/build/reports/jacoco/jacocoTestReport/` |
+| Coverage floors | `python3 scripts/coverage-floors.py app/build/reports/jacoco/jacocoTestReport/jacocoTestReport.xml` | `scripts/coverage-floors.py` |
 | Instrumentation tests | `./gradlew connectedDebugAndroidTest` (requires a device/emulator) | `app/src/androidTest/` |
 | Debug build | `./gradlew assembleDebug` | `app/build/outputs/apk/debug/` |
 
@@ -16,15 +17,36 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-20)
 
-- **163 JVM unit tests** pass (including `ScreenPolicyTest` (17) and the D-57 `DocumentFileStoreTest` collision/account tests).
-- **115 Android instrumentation tests** pass on an Android 14 API 34 emulator (including R-3, R-4/R-5 cross-account cleanup and fresh-folder retention, D-55 immutable publication/idempotent digest repair/real process-death after file publication before commit, D-56 scheduling-failure and serialized queue tests, and D-57 on-disk collision/cleanup tests).
-- **28 review real-server checks** pass on CT106 using temporary docs instances and a loopback STARTTLS SMTP sink (script `/root/webauth_round8_review_real_tests.py`, log alongside), including rejection of malformed server document identifiers. The **38 round-8 regression checks** passed before the old live-email script was guarded against accidental reruns. The review suite sends **no live email**, so it creates no mail-gateway bounce notices in `ian@` or `admin@webauth.com.au`.
-- **Measured combined coverage:** 41.3% line, 32.6% branch, 41.6% instruction, 46.6% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). The policy classes (`SyncScreenPolicy`, `ScreenFeedbackPolicy`, `DownloadRevisionPolicy`) are at 100% line coverage; component floors remain open for the screens/activity.
-- **Cutover default:** `ROOM_CUTOVER_ENABLED` is `true` by default; both test suites also pass with `-PwebauthRoomCutover=false` (kill switch).
-- **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
-- Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
+- **167 JVM unit tests** pass (0 failed, 0 skipped), including `ScreenPolicyTest` (17), D-57 `DocumentFileStoreTest`, D-42 policy tests, `AtomicFilesTest`, `TransportErrorClassifierTest` and `ConsistencyModelsTest`.
+- **135 Android instrumentation tests** pass:
+  - Android 14 (**API 34**) emulator: default cutover-on build and `-PwebauthRoomCutover=false` kill-switch build.
+  - Android 16 (**API 36**) emulator: default cutover-on build.
+  - Android 8.0 (**API 26**) emulator: default cutover-on build and `-PwebauthRoomCutover=false` kill-switch build.
+  - New in the D-42 pass: `DocumentsScreenCoverageTest` (6), `VaultFragmentScreenCoverageTest` (11, covering pairing/create/unlock/loading/error/storage recovery, account routes, create success/failure, NFC-fallback unlock and epoch refusal, sync/filter/offline/integrity/delete, tombstone authentication, rollback/unverified fallback, v1 format migration, legacy delete, 409 relock, item menu and biometric helper paths), `DocumentFileStoreInstrumentedTest` additions with the debug `StageTestProvider`, and `D22RoomPathInstrumentedTest` publication-query/clear coverage.
+- **Measured combined coverage (JaCoCo, unit + instrumentation):** **61.3% line / 47.7% branch / 61.3% instruction / 62.6% method / 66.3% class**.
+- **D-42 component coverage floors all pass** (`scripts/coverage-floors.py`, line coverage):
 
-High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `PushTokenPolicy` (100%), `VaultCachePolicy` (100%), `VaultCacheWriteGate` (93.8%), `VaultCache` (95.7% with instrumentation), and `DocumentFileStore` companion logic (100%). `VaultFragment` and `DocumentsActivity` remain largely uncovered (activity is ~20% lines; fragment ~0%).
+| Component | Coverage | Floor |
+|---|---|---:|
+| `VaultRepository` | 90.5% (474/524) | 90% |
+| Deletion journal / operation store | 98.7% (659/668) | 95% |
+| Atomic file replacement (`AtomicFiles`, `DocumentFileStore`) | 100.0% (160/160) | 95% |
+| Signing operation coordinator | 97.8% (446/456) | 90% |
+| Error classification | 100.0% (26/26) | 95% |
+| Synchronisation controller | 94.3% (133/141) | 90% |
+| `DocumentsActivity` (+ extracted `DocumentScreenText`) | 79.7% (739/927) | 60% |
+| `VaultFragment` (+ extracted auth/lobby/status screens) | 87.0% (531/610) | 70% |
+| Application aggregate | 61.1% (8525/13946) | 35% |
+
+- **Screen split (D-42):** pure wording/formatting moved to `DocumentScreenText`; view construction moved to `VaultAuthScreens`, `VaultLobbyScreen` and `VaultStatusScreens`; `VaultFragment` keeps state/orchestration and `DocumentsActivity` keeps activity lifecycle, dialogs and API/storage calls. No behaviour change intended; all instrumentation tests pass after the split.
+- **Review real-server checks:** **28 review checks** pass on CT106 using temporary docs instances and a loopback STARTTLS SMTP sink (script `/root/webauth_round8_review_real_tests.py`, log alongside), including rejection of malformed server document identifiers. The **38 round-8 regression checks** passed before the old live-email script was guarded against accidental reruns. The review suite sends **no live email**, so it creates no mail-gateway bounce notices in `ian@` or `admin@webauth.com.au`.
+- **Vault server tests:** **55 tests run, 54 pass, 1 skipped** via `./venv/bin/python -m unittest discover -s tests` on CT106, including the new `AccountDeletionForeignKeyTest` and a corrected pre-existing tombstone test call. The account-deletion fix is detailed under D-58 in `docs/DEFECT_REGISTER.md`.
+- **Physical S24 (SM-S928B, Android 17 / API 37) end-to-end run:** passed with an isolated signed release build `au.com.webauth.e2e` (same source/certificate, `applicationIdSuffix ".e2e"`) because the S24's installed Play build is signed with the Google Play App Signing certificate (`b4f4dcf9…`), which a local upload-key signed APK (`c69d59c3…`) cannot replace in place; uninstalling would erase the production app's vault pairing data (`allowBackup=false`). The installed production app remains **1.13.1 (62)** and untouched. Verified on the S24: pair with a one-time admin code, create a new vault, Room cutover, add/search/delete a login, biometric enable (fingerprint prompt), biometric unlock, passphrase unlock after relaunch, upload/sign a PDF with selfie capture, verify PAdES valid/hash unchanged/photo captured, download the signed PDF, create/view/revoke a privileged legal QR share, delete the QA vault account and return to the Pair screen. The QA account had no real mailbox, so the post-signing email delivery correctly reported failure; the app kept the signed document and reported the delivery failure. After the run, the QA test document/share/operation rows were removed from `webauth-docs` and the QA account from `webauth-vault`; backups are in `/root/webauth-round11-backup-20261220/`. The public verify page returned HTTP 200 in headless Chromium (`Registered document — Certificate Verification`); full web magic-link sign-in was not exercised because the QA account has no mailbox.
+- **Minified release smoke:** signed release APK (R8 minified) installed and launched on the API 34 emulator in airplane mode; Home and Vault (Pair) screens rendered, More → About showed `Version 1.13.3 (64)`, no crash in logcat, and the release cache contained only the ART oat cache with no temp/signed-document residue. Startup offline on a paired device with a live session is also covered by `VaultFragmentScreenCoverageTest` and the QA trial.
+- **Cutover default:** `ROOM_CUTOVER_ENABLED` is `true` by default; both test suites pass with default and `-PwebauthRoomCutover=false`.
+- **Lint:** `lintDebug` passes with warnings remaining (pre-existing warnings are not yet cleaned up or baselined).
+- **Signing verification:** release APK/AAB signing certificate matches the White Rabbit release upload key (`C69D59C3…51321E`). Production S24 Play install uses the Google Play App Signing key, not this upload key.
+- **Server account deletion (D-58):** the S24 E2E run exposed a 500 on `DELETE /v1/account` when the account had `vault_operations` (e.g. after signing/deleting items). Fixed on CT106 before deleting the QA account; server tests cover `vault_operations`, `browser_hints`, `push_tokens` and `device_link_codes` hint cleanup. Remaining server follow-up: `webauth-vault` account deletion does not currently propagate to `webauth-docs` records/blobs owned by that email; QA residue was removed manually for this run.
 
 ## What the tests cover now
 
@@ -32,9 +54,10 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 - Multipart body construction, SHA-256 matching, header sanitisation and temp-file cleanup on failure.
 - Cache-write revision gate, stale-writer rejection and delete-writer ordering.
 - Vault cache round-trip, corrupt-cache exception instead of empty list, wrong-key rejection (instrumentation, AndroidKeyStore).
-- Private file staging, delete scoping and stale cleanup (instrumentation).
-- Document file name sanitisation and traversal rejection.
-- `DocumentsActivity` recreation, pending upload state restoration and absence of the device token from saved activity state (instrumentation).
+- Private file staging, delete scoping, stale cleanup, account-isolated immutable publication paths and fresh-folder retention (instrumentation).
+- Document file name sanitisation, digest-derived components, traversal rejection and provider metadata/oversize/missing-stream handling.
+- `DocumentsActivity` recreation, pending upload state restoration, absence of the device token from saved activity state, document list/identity/delivery/empty/share-register/incoming-share/local-server refresh/events/download publication/stale-revision rejection/prepareUpload/comparePhoto/uploadAndSign flows (instrumentation).
+- Vault screen states and flows through pairing/create/unlock/loading/error/storage recovery, account routes, sync/tombstone/rollback/v1 migration/offline/integrity/delete/feedback and biometric helper paths (instrumentation).
 - Push token registration deduplication and vault deletion cache policy.
 - 1.13.3 foundation: canonical operation payload binding, deletion state machine and Room transactions (intent/confirm/reject/reconcile/quarantine), separate monotonic signing/delivery states including DELIVERY_UNKNOWN, document revision publication guard, AtomicFiles interrupted/concurrent replacement and clock-jump cleanup, mandatory signing selfie policy, transport error classification for oversized success/error responses.
 - D-15..D-21 implementation-review fixes: download content validation before atomic move (non-empty/Content-Length/digest/PDF structure), version-aware deletion confirmation, transactional `completeSigning` result persistence, delivery gated on SIGNED, authoritative cancellation rules, single-transaction offline snapshot with unknown-state fail-closed recovery, cancellation propagation.
@@ -55,17 +78,15 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 
 ## Known gaps (not yet adequate)
 
-- Genuine OS process death is now covered by `D23ProcessDeathInstrumentedTest` at five commit points (sync commit, deletion confirmation, signing completion, legacy import and final cutover) using the debug-only `:crashvictim` process — a real `Process.killProcess` while a transaction or migration is in flight, followed by reopen and retry. The 14-step manual on-device trial (`docs/QA_ROOM_CUTOVER.md`, results in `docs/QA_ROOM_CUTOVER-RESULTS.md`) passed on 2026-12-19 after the Q-1..Q-6 and server fixes. Real-server operation/revision/outbox failure tests now pass against CT106; remaining are physical-device hardware biometrics, API 26 matrix and full end-to-end UI checks.
+- Automated instrumentation does not drive the system biometric prompt, camera/selfie capture, QR scanner or the public web magic-link sign-in; the S24 run exercised the biometric prompt, camera capture and signing UI manually, and the public verify page was checked headlessly without sign-in. Full web mailbox/magic-link login remains untested in this pass.
+- The S24 production Play-signed app cannot be replaced in place by a locally signed APK (Play App Signing key vs local upload key). A real Play-track upgrade smoke remains a release/publication gate; the isolated `.e2e` build was used for device E2E to preserve the production app's pairing data.
+- `webauth-vault` account deletion does not yet propagate deletion to `webauth-docs` rows/blobs owned by the same email; QA residue from this run was removed manually with backups.
 - No memory-pressure / low-RAM / large-file stress test on a constrained device or emulator.
-- Real-server interrupted-operation/duplicate/idempotency/restart tests are covered (38 regression + 28 review checks), but full end-to-end UI flows against a live backend are not automated. The review suite uses temporary docs instances and a loopback SMTP sink; live-email tests require a disposable mail path and are guarded. Document publication has a genuine process-death test after file publication and before DB commit (D-55), plus on-device repair/cleanup and D-56/D-57 tests.
-- No instrumentation coverage for biometric prompt, camera/selfie capture, QR scanner or the full signing flow.
-- `VaultFragment` sync/delete routing and `DocumentsActivity` signing/download publication are wired through `VaultStore`/`VaultRepository`; the first screen-decision refactor pass moved sync/tombstone/rollback/migration/status logic, outcome wording/refresh policy and download-revision checks into unit-tested policy objects. Screen classes still render many paths that are exercised only by the manual 14-step trial, not full UI automation. `ROOM_CUTOVER_ENABLED` is true by default on the development branch (kill switch `-PwebauthRoomCutover=false`); production remains HOLD.
 - Broad exception handling remains in several legacy components and has not yet had a systematic failure-path audit.
-- `DocumentsActivity` and `VaultFragment` remain large; document downloads are revision-guarded, published to immutable revision paths through `VaultRepository`, digest-verified before forwarding, and backend operation-ID/signing-status/idempotency/delivery-outbox/document-ID contracts are implemented and verified on CT106 (66 real-server checks total: 38 regression + 28 review). Remaining: further screen/activity refactor, physical-device hardware biometrics/API 26/end-to-end gates and component coverage floors.
-- Coverage floors from the 1.13.3 specification (repository 90%, deletion journal 95%, atomic files 95%, signing coordinator 90%, error classification 95%, sync controller 90%, DocumentsActivity 60%, VaultFragment 70%, aggregate 35%) are not yet enforced.
+- Coverage is measured with instrumentation on API 34 only; the API 26/36 runs verify behaviour, not a merged coverage figure. Application aggregate line coverage (61.3%) and screen coverage are still modest despite meeting the floors.
 - No independent security audit; source publication is not an audit.
 - Client-side tests cannot establish server-side enforcement, rate limiting or operational security.
 
 ## Interpretation
 
-Use these results as a starting baseline for incremental coverage and failure-path work. Do not treat the green CI run, source publication or signing certificate match as a production-rollout recommendation.
+Use these results as a starting baseline and release-gate evidence for the 1.13.3 candidate. Do not treat the green CI run, source publication, coverage floors or signing certificate match as a production-rollout recommendation: production remains **HOLD** pending a fresh external review sign-off and publication approval.

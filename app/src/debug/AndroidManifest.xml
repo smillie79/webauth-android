@@ -4,11 +4,18 @@
   instrumentation tests can kill a real process in the middle of a real Room
   transaction. Never part of a release build.
 -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application
+        android:usesCleartextTraffic="true"
+        tools:replace="android:usesCleartextTraffic">
         <service
             android:name="au.com.webauth.debug.CrashVictimService"
             android:exported="false"
             android:process=":crashvictim" />
+        <provider
+            android:name="au.com.webauth.debug.StageTestProvider"
+            android:authorities="${applicationId}.stagetest"
+            android:exported="false" />
     </application>
 </manifest>

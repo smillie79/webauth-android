@@ -35,5 +35,9 @@ class TransportErrorClassifierTest {
         assertEquals(TransportFailure.AuthenticationExpired, TransportErrorClassifier.fromThrowable(VaultApiException(401, "expired")))
         assertEquals(TransportFailure.Validation(null), TransportErrorClassifier.fromThrowable(VaultApiException(422, "bad")))
         assertEquals(TransportFailure.Cancelled, TransportErrorClassifier.fromThrowable(CancellationException("cancelled")))
+        assertEquals(TransportFailure.NetworkUnavailable, TransportErrorClassifier.fromThrowable(VaultNetworkException("offline")))
+        assertEquals(TransportFailure.InvalidResponse, TransportErrorClassifier.fromThrowable(org.json.JSONException("bad json")))
+        assertEquals(TransportFailure.Unknown("boom"), TransportErrorClassifier.fromThrowable(RuntimeException("boom")))
+        assertEquals(TransportFailure.Unknown("HTTP 418"), TransportErrorClassifier.fromStatus(418))
     }
 }

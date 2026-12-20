@@ -1,10 +1,13 @@
 package au.com.webauth
 
 import android.content.Context
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import au.com.webauth.consistency.OperationScope
+import au.com.webauth.debug.StageTestProvider
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -121,5 +124,52 @@ class DocumentFileStoreInstrumentedTest {
             target.delete()
             folder.delete()
         }
+    }
+
+    @Test
+    fun stageDocumentReadsDisplayMetadataMimeAndRejectsOversizeOrMissingStream() {
+        val payload = "%PDF-1.4 test".toByteArray()
+        val uri = Uri.parse("content://${context.packageName}.stagetest/doc")
+        StageTestProvider.reset()
+        StageTestProvider.displayName = "report.pdf"
+        StageTestProvider.reportedSize = payload.size.toLong()
+        StageTestProvider.mimeType = "application/pdf"
+        StageTestProvider.content = payload
+        try {
+            val staged = DocumentFileStore(context).stageDocument(uri)
+            try {
+                assertEquals("report.pdf", staged.name)
+                assertEquals("application/pdf", staged.mime)
+                assertArrayEquals(payload, File(staged.path).readBytes())
+            } finally {
+                File(staged.path).delete()
+            }
+
+            StageTestProvider.reportedSize = BoundedIo.MAX_DOCUMENT_BYTES + 1
+            val tooLarge = runCatching {
+                DocumentFileStore(context).stageDocument(uri)
+            }.exceptionOrNull()
+            assertTrue(tooLarge is BoundedIo.TooLargeException)
+
+            StageTestProvider.reset()
+            StageTestProvider.reportedSize = 0L
+            StageTestProvider.mimeType = null
+            val missing = runCatching {
+                DocumentFileStore(context).stageDocument(uri)
+            }.exceptionOrNull()
+            assertTrue(missing is IllegalStateException)
+        } finally {
+            StageTestProvider.reset()
+        }
+    }
+
+    @Test
+    fun signedAndSharedDocumentFilePathsStayInsideStore() {
+        val store = DocumentFileStore(context)
+        val signed = store.signedDocumentFile("signed-${UUID.randomUUID()}.pdf")
+        assertTrue(signed.canonicalPath.contains("signed-documents"))
+        val shared = store.sharedDocumentFile("account@example.test", "share-${UUID.randomUUID()}")
+        assertTrue(shared.canonicalPath.contains("signed-documents"))
+        assertTrue(shared.name.endsWith(".pdf"))
     }
 }

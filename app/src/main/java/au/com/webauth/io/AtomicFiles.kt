@@ -61,14 +61,20 @@ object AtomicFiles {
         }
     }
 
-    private fun moveAtomically(temp: File, target: File) {
-        try {
+    internal fun moveAtomically(
+        temp: File,
+        target: File,
+        move: (File, File) -> Unit = { from, to ->
             Files.move(
-                temp.toPath(),
-                target.toPath(),
+                from.toPath(),
+                to.toPath(),
                 StandardCopyOption.ATOMIC_MOVE,
                 StandardCopyOption.REPLACE_EXISTING,
             )
+        },
+    ) {
+        try {
+            move(temp, target)
         } catch (exc: AtomicMoveNotSupportedException) {
             throw AtomicReplaceUnavailableException(
                 "Atomic replacement is not supported for this destination; the existing file was preserved.",

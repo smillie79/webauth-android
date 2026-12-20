@@ -225,6 +225,14 @@ data class VaultItem(
 object VaultApi {
     const val BASE_URL = "https://auth.webauth.com.au/vault-api"
 
+    /**
+     * Production endpoint by default. Instrumentation tests point this at a
+     * local in-process HTTP server; debug builds permit cleartext so the test
+     * server can run on 127.0.0.1 without weakening release transport security.
+     */
+    @Volatile
+    var baseUrl: String = BASE_URL
+
     var deviceAuth: DeviceAuth? = null
         private set
 
@@ -1020,7 +1028,7 @@ object VaultApi {
     ): JSONObject {
         val bodyBytes = body?.toString()?.toByteArray(StandardCharsets.UTF_8)
         val auth = deviceAuth
-        val connection = (URL(BASE_URL + path).openConnection() as HttpURLConnection).apply {
+        val connection = (URL(baseUrl + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 20_000
             readTimeout = 30_000
@@ -1295,7 +1303,7 @@ object VaultApi {
         contentType: String?,
     ): HttpURLConnection {
         val auth = deviceAuth
-        return (URL(BASE_URL + path).openConnection() as HttpURLConnection).apply {
+        return (URL(baseUrl + path).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 20_000
             readTimeout = 120_000
