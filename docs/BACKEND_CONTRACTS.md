@@ -170,10 +170,13 @@ Every operation bound to authenticated account/vault; account change or vault ro
 6. Stable error codes/statuses and small error bodies.
 7. Contract tests for duplicate simultaneous requests, payload mismatch, server restart, completed resubmission, accepted-before-crash email, expired history, out-of-order states.
 
-## Implementation status (CT106, 2026-12-19)
+## Implementation status (CT106, 2026-12-20)
 
-- **Files:** `/opt/webauth-vault/app.py`, `/opt/webauth-docs/mobile.py`, `/opt/webauth-docs/database.py`.
-  Backups: `/root/webauth-round8-backup-20261219/` on CT106. Services restarted and active.
+- **Files:** `/opt/webauth-vault/app.py`, `/opt/webauth-docs/mobile.py`, `/opt/webauth-docs/database.py`,
+  `/opt/webauth-docs/main.py`; host mirror `/usr/local/sbin/lmv-webauth-mail-log-sync` + cron
+  `/etc/cron.d/lmv-webauth-mail-log-sync`.
+  Backups: `/root/webauth-round8-backup-20261219/` and `/root/webauth-round9-backup-20261220/` on CT106.
+  Services restarted and active.
 - **Operation records/idempotency:** `vault_operations` (deletes) and `mobile_operations` (signing) store operation ID,
   account/owner, kind, independent server payload hash, client payload hash, state, HTTP status, stored response,
   document/item IDs, error code/reason, timestamps. Clients `>= 1.13.3` must send `operation_id` + `payload_hash`
@@ -183,19 +186,45 @@ Every operation bound to authenticated account/vault; account change or vault ro
   `409 operation_scope_mismatch` (status query `403 operation_forbidden`). Signing reserves a `PROCESSING` row before
   side effects; delete mutation and completion commit in one `BEGIN IMMEDIATE` transaction. Entries older than
   `WEBAUTH_OPERATION_RETENTION_DAYS` (default 400) return `410 operation_expired` and are never reprocessed on retry.
+- **Signing completion and crash truth (S-1):** `documents.operation_id` is written in the same transaction as the
+  signed document, outbox row and `mobile_operations SIGNED` completion. A helper resolves a PROCESSING operation
+  from a document carrying its operation ID; `record_operation_failure` never overwrites SIGNED and derives SIGNED
+  if the document exists. Startup sweep and the status query perform the same resolution; only a stale
+  (`WEBAUTH_SIGN_PROCESSING_STALE_SECONDS`, default 300) PROCESSING row with no document becomes FAILED
+  (`signing_processing_expired`, HTTP 409). Completed resubmission returns the original signed document.
+- **Delete retry after rotation (S-2):** stored operation lookup happens before `require_vault_epoch`, so a retry
+  with the previous epoch returns the stored result; any new mutation still fails 409 on a stale epoch.
 - **Status query:** `GET /v1/operations/{operation_id}` (signed device auth) returns vault delete operations or proxies
   to docs `GET /api/mobile/operations/{operation_id}` for signing; returns typed `404 operation_not_found` and
-  `503 history_unavailable`. Signing status includes `signing_state`, `delivery_state`, `document_id`, `result`,
-  `http_status`, `error_code`, `reason`.
+  `503 history_unavailable`. Signing status includes `signing_state`, `delivery_state`, `delivery_id`, `message_id`,
+  `provider_message_id`, `delivery_attempts`, `document_id`, live `result`, `http_status`, `error_code`, `reason`.
+  The vault proxy also forwards `POST /v1/documents/{doc_id}/delivery/retry`.
 - **Signing-photo enforcement:** `/api/mobile/documents/sign` independently rejects a missing/empty/unreadable photo
-  (422 `signing photo required`/400); a completed resubmission returns the original signed document without re-signing.
+  (422 `signing photo required`/400).
 - **Document revisions (D-26):** `documents.revision` defaults to 1 (existing rows migrated); `update_document_signature`
   increments it; list/get/verify include `revision`; signed-download responses include `X-WebAuth-Document-Revision`.
   The Android client requires that header and publishes completed downloads atomically under a revision/digest guard.
-- **Delivery:** the signing operation record stores the inline email outcome and `delivery_state`
-  (`ACCEPTED`/`FAILED`/`DELIVERY_UNKNOWN` where evidence is indeterminate). A separate transactional delivery-outbox
-  worker with provider-log reconciliation remains follow-up server work; no re-signing occurs on email failure.
-- **Verification:** 38 real-server checks pass (`/root/webauth_round8_real_tests.py`, log
-  `/root/webauth_round8_real_tests.log` on CT106) including concurrent duplicates, payload/scope mismatch, server
-  restart durability, expiry typing, signing status direct/via vault proxy, vault-proxy multipart signing and revision
-  list/download/verify.
+- **Transactional delivery outbox (P1-20, §3.2.6–10):** `delivery_outbox` and `delivery_attempts` are created by
+  `db.init_db()`. Signing commits document + outbox (`QUEUED`, stable `delivery_id`, stable Message-ID, signed path,
+  recipient, mode) + operation completion atomically; no email is sent before that commit. A background worker claims
+  one due job at a time (`SENDING`, attempt row), sends via SMTP, records `ACCEPTED` with the SMTP Queue-ID, or
+  `FAILED` for pre-acceptance errors (`smtp_connect_failed`, `smtp_recipients_refused`, `smtp_rejected_*`). A
+  disconnect/timeout after DATA becomes `DELIVERY_UNKNOWN`; startup marks any `SENDING` row left by a restart
+  `DELIVERY_UNKNOWN` and never auto-resends it. The worker reconciles `DELIVERY_UNKNOWN` from
+  `/var/lib/webauth-docs/provider-mail.log` (mirrored every minute from CT135 Postfix logs by exact Message-ID) and
+  records provider evidence/Queue-ID. `POST /api/mobile/documents/{doc_id}/delivery/retry` allocates a **new**
+  delivery ID only after definitive `FAILED` and never re-signs; `DELIVERY_UNKNOWN` returns 409
+  `delivery_reconciliation_required`. `POST /api/mobile/deliveries/{delivery_id}/reconcile` runs provider-log
+  reconciliation on demand. Signing state stays `SIGNED` regardless of delivery outcome.
+- **Client delivery reconciliation:** `SignResponse` parses `delivery_state`, `delivery_id`, `delivery_status` and
+  `provider_message_id`; `VaultRepository.persistSigningOutcome` records the server delivery ID/state and immutable
+  provider ID; `reconcilePendingSignings` includes SIGNED rows with QUEUED/SENDING/DELIVERY_UNKNOWN delivery and calls
+  `reconcileSigningDelivery` with monotonic state validation (new delivery ID accepted only after FAILED).
+  `SigningOutcomeMessages.signed` maps queued/sending, accepted, delivery-unknown and failed evidence, and the
+  document list labels queued/sending/unconfirmed delivery.
+- **Verification (2026-12-20):** 38 round-8 regression checks + 26 review-follow-up real-server checks pass on CT106.
+  Scripts/logs: `/root/webauth_round8_real_tests.py` (+ `.log`), `/root/webauth_round8_review_real_tests.py`
+  (+ `.log`). The review suite forces SMTP failure on a temporary docs instance with a separate DB, verifies signed
+  document/download/status/retry semantics, verifies provider-log reconciliation without resend, SIGKILLs the main
+  docs service after document commit and verifies SIGNED recovery, exercises startup/status PROCESSING reconciliation,
+  and proves S-2 stale-epoch retry ordering.

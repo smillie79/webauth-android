@@ -127,3 +127,24 @@ release/AAB builds pass; coverage 38.5% line / 29.0% branch (39.1% instruction, 
   29.4% branch / 39.7% instruction / 44.2% method.
 - The manual 14-step on-device trial was not repeated after round 8; round 8 changes are covered by the automated
   instrumentation suite and real-server checks. Production remains HOLD.
+
+## Round 8 review follow-up verification (2026-12-20)
+
+- **Android:** 107 instrumentation tests pass on API 34 emulator with the default cutover-on build and with
+  `-PwebauthRoomCutover=false`; 145 JVM unit tests pass. Added: R-2 publication-failure consistency, outbox
+  queued/deferred delivery recording, delivery-only status reconciliation, DELIVERY_UNKNOWN unresolved wording,
+  provider-ID/attempt checks and delivery-monotonicity regression coverage.
+- **Real server (CT106):** **26 review checks** pass via `/root/webauth_round8_review_real_tests.py` (log
+  `/root/webauth_round8_review_real_tests.log`) and the **38 round-8 regression checks** still pass via
+  `/root/webauth_round8_real_tests.py`. Review checks force SMTP failure on a temporary docs instance with a separate
+  DB, verify signing stays SIGNED with delivery FAILED and the signed PDF downloadable, verify retry uses a new
+  delivery ID without re-signing, prove DELIVERY_UNKNOWN refuses blind retry and reconciles to ACCEPTED from a
+  provider Message-ID/Queue-ID log line without re-sending, SIGKILL the main docs service after document commit and
+  verify SIGNED recovery, verify startup/status PROCESSING reconciliation, and prove S-2 stale-epoch retry ordering.
+- **Server deployment:** CT106 services active; pre-change backups in `/root/webauth-round9-backup-20261220/`.
+  Host mirror `/usr/local/sbin/lmv-webauth-mail-log-sync` (cron every minute) writes
+  `/var/lib/webauth-docs/provider-mail.log` from CT135 Postfix logs.
+- **Build/quality:** `lintDebug` passes; debug/release APK and release AAB builds pass; combined coverage
+  **40.4% line / 30.6% branch / 40.5% instruction / 44.6% method**.
+- Production remains HOLD pending a fresh review pass, physical-device hardware-biometric/API 26/end-to-end UI
+  gates and D-42 component coverage floors. No tag, Play or `/source/` publication has been made.

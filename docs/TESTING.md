@@ -14,12 +14,12 @@ This page records what is tested, how it is run, and what is still missing. It i
 
 CI runs unit tests, lint, unit coverage and a debug build, plus a second job on an Android 14 (API 34) emulator that runs instrumentation tests and produces a combined coverage report.
 
-## Current baseline (2026-12-19)
+## Current baseline (2026-12-20)
 
-- **143 JVM unit tests** pass.
-- **102 Android instrumentation tests** pass on an Android 14 API 34 emulator.
-- **38 real-server checks** pass on CT106 against live `webauth-vault` + `webauth-docs` (script `/root/webauth_round8_real_tests.py`, log `/root/webauth_round8_real_tests.log`; operation IDs/idempotency, concurrency, mismatch, restart durability, expiry typing, signing status direct/proxy, vault-proxy multipart sign, document revision list/download/verify).
-- **Measured combined coverage:** 39.8% line, 29.4% branch, 39.7% instruction, 44.2% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
+- **145 JVM unit tests** pass.
+- **107 Android instrumentation tests** pass on an Android 14 API 34 emulator.
+- **38 round-8 regression real-server checks** and **26 round-8 review real-server checks** pass on CT106 against live `webauth-vault` + `webauth-docs` (scripts `/root/webauth_round8_real_tests.py` and `/root/webauth_round8_review_real_tests.py`, with `.log` files; operation IDs/idempotency, concurrency, mismatch, restart durability, expiry typing, signing status direct/proxy, vault-proxy multipart sign, document revisions, forced SMTP failure, outbox retry/reconciliation/no-resend, SIGKILL-after-document recovery, PROCESSING sweep/status recovery, and S-2 stale-epoch retry).
+- **Measured combined coverage:** 40.4% line, 30.6% branch, 40.5% instruction, 44.6% method (JaCoCo, unit + instrumentation, 1.13.3 development branch). Still below the component coverage floors; no threshold is enforced yet (coverage uplift was not pursued, per review guidance).
 - **Cutover default:** `ROOM_CUTOVER_ENABLED` is `true` by default; both test suites also pass with `-PwebauthRoomCutover=false` (kill switch).
 - **Lint:** `lintDebug` passes with warnings remaining (the report currently has hundreds of pre-existing warnings; warnings are not yet cleaned up or baselined).
 - Signing verification: release APK/AAB signing certificate matches the Play release key (`C69D59C3…51321E`).
@@ -55,13 +55,13 @@ High-coverage areas include `BoundedIo` (100% lines), `MultipartBody` (100%), `P
 
 ## Known gaps (not yet adequate)
 
-- Genuine OS process death is now covered by `D23ProcessDeathInstrumentedTest` at five commit points (sync commit, deletion confirmation, signing completion, legacy import and final cutover) using the debug-only `:crashvictim` process — a real `Process.killProcess` while a transaction or migration is in flight, followed by reopen and retry. The 14-step manual on-device trial (`docs/QA_ROOM_CUTOVER.md`, results in `docs/QA_ROOM_CUTOVER-RESULTS.md`) passed on 2026-12-19 after the Q-1..Q-6 and server fixes. Real-server operation/revision failure tests now pass against CT106; remaining are physical-device hardware biometrics, API 26 matrix and full end-to-end UI checks.
+- Genuine OS process death is now covered by `D23ProcessDeathInstrumentedTest` at five commit points (sync commit, deletion confirmation, signing completion, legacy import and final cutover) using the debug-only `:crashvictim` process — a real `Process.killProcess` while a transaction or migration is in flight, followed by reopen and retry. The 14-step manual on-device trial (`docs/QA_ROOM_CUTOVER.md`, results in `docs/QA_ROOM_CUTOVER-RESULTS.md`) passed on 2026-12-19 after the Q-1..Q-6 and server fixes. Real-server operation/revision/outbox failure tests now pass against CT106; remaining are physical-device hardware biometrics, API 26 matrix and full end-to-end UI checks.
 - No memory-pressure / low-RAM / large-file stress test on a constrained device or emulator.
-- Real-server interrupted-operation/duplicate/idempotency/restart tests are covered (38 checks), but full end-to-end UI flows against a live backend and delivery-outbox integration are not.
+- Real-server interrupted-operation/duplicate/idempotency/restart tests are covered (38 regression + 26 review checks), but full end-to-end UI flows against a live backend are not automated.
 - No instrumentation coverage for biometric prompt, camera/selfie capture, QR scanner or the full signing flow.
 - `VaultFragment` sync/delete routing and `DocumentsActivity` signing/download publication are wired through `VaultStore`/`VaultRepository`; screen/UI paths are exercised by the manual 14-step trial and repository/instrumentation suites, but not full UI automation. `ROOM_CUTOVER_ENABLED` is true by default on the development branch (kill switch `-PwebauthRoomCutover=false`); production remains HOLD.
 - Broad exception handling remains in several legacy components and has not yet had a systematic failure-path audit.
-- `DocumentsActivity` remains large; document downloads are now revision-guarded and published through `VaultRepository`, and backend operation-ID/signing-status/idempotency contracts are implemented and verified on CT106 (38 real-server checks). Remaining: delivery-outbox worker/provider reconciliation, physical-device hardware biometrics/API 26/end-to-end gates and coverage floors.
+- `DocumentsActivity` remains large; document downloads are now revision-guarded and published through `VaultRepository`, and backend operation-ID/signing-status/idempotency/delivery-outbox contracts are implemented and verified on CT106 (64 real-server checks total). Remaining: physical-device hardware biometrics/API 26/end-to-end gates and coverage floors.
 - Coverage floors from the 1.13.3 specification (repository 90%, deletion journal 95%, atomic files 95%, signing coordinator 90%, error classification 95%, sync controller 90%, DocumentsActivity 60%, VaultFragment 70%, aggregate 35%) are not yet enforced.
 - No independent security audit; source publication is not an audit.
 - Client-side tests cannot establish server-side enforcement, rate limiting or operational security.
