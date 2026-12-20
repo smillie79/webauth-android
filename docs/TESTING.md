@@ -17,18 +17,19 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 
 ## Current baseline (2026-12-20)
 
-- **167 JVM unit tests** pass (0 failed, 0 skipped), including `ScreenPolicyTest` (17), D-57 `DocumentFileStoreTest`, D-42 policy tests, `AtomicFilesTest`, `TransportErrorClassifierTest` and `ConsistencyModelsTest`.
+- **168 JVM unit tests** pass (0 failed, 0 skipped), including `ScreenPolicyTest` (17), D-57 `DocumentFileStoreTest`, D-42 policy tests, `AtomicFilesTest`, `TransportErrorClassifierTest`, `ConsistencyModelsTest` and the BouncyCastle 1.86 Argon2 known-answer test (`VaultCryptoTest.argon2idMatchesReferenceKnownAnswers`, also verified to pass on 1.78.1 before the upgrade).
 - **135 Android instrumentation tests** pass:
   - Android 14 (**API 34**) emulator: default cutover-on build and `-PwebauthRoomCutover=false` kill-switch build.
   - Android 16 (**API 36**) emulator: default cutover-on build.
   - Android 8.0 (**API 26**) emulator: default cutover-on build and `-PwebauthRoomCutover=false` kill-switch build.
+  - Re-run after the security assessment fixes (BouncyCastle 1.86, data-extraction rules, companion Play certificate pin): all five configurations pass.
   - New in the D-42 pass: `DocumentsScreenCoverageTest` (6), `VaultFragmentScreenCoverageTest` (11, covering pairing/create/unlock/loading/error/storage recovery, account routes, create success/failure, NFC-fallback unlock and epoch refusal, sync/filter/offline/integrity/delete, tombstone authentication, rollback/unverified fallback, v1 format migration, legacy delete, 409 relock, item menu and biometric helper paths), `DocumentFileStoreInstrumentedTest` additions with the debug `StageTestProvider`, and `D22RoomPathInstrumentedTest` publication-query/clear coverage.
-- **Measured combined coverage (JaCoCo, unit + instrumentation):** **61.3% line / 47.7% branch / 61.3% instruction / 62.6% method / 66.3% class**.
+- **Measured combined coverage (JaCoCo, unit + instrumentation):** **61.4% line / 49.3% branch / 61.9% instruction / 62.8% method / 66.5% class**. JaCoCo is pinned to 0.8.16 for AGP instrumentation and Gradle tests because BouncyCastle 1.86 ships Java 25 multi-release classes (class-file major 69; 0.8.14+ required).
 - **D-42 component coverage floors all pass** (`scripts/coverage-floors.py`, line coverage):
 
 | Component | Coverage | Floor |
 |---|---|---:|
-| `VaultRepository` | 90.5% (474/524) | 90% |
+| `VaultRepository` | 90.8% (476/524) | 90% |
 | Deletion journal / operation store | 98.7% (659/668) | 95% |
 | Atomic file replacement (`AtomicFiles`, `DocumentFileStore`) | 100.0% (160/160) | 95% |
 | Signing operation coordinator | 97.8% (446/456) | 90% |
@@ -36,9 +37,10 @@ CI runs unit tests, lint, unit coverage and a debug build, plus a second job on 
 | Synchronisation controller | 94.3% (133/141) | 90% |
 | `DocumentsActivity` (+ extracted `DocumentScreenText`) | 79.7% (739/927) | 60% |
 | `VaultFragment` (+ extracted auth/lobby/status screens) | 87.0% (531/610) | 70% |
-| Application aggregate | 61.1% (8525/13946) | 35% |
+| Application aggregate | 61.3% (8512/13896) | 35% |
 
 - **Screen split (D-42):** pure wording/formatting moved to `DocumentScreenText`; view construction moved to `VaultAuthScreens`, `VaultLobbyScreen` and `VaultStatusScreens`; `VaultFragment` keeps state/orchestration and `DocumentsActivity` keeps activity lifecycle, dialogs and API/storage calls. No behaviour change intended; all instrumentation tests pass after the split.
+- **Security assessment response (2026-12-20):** `docs/SECURITY_ASSESSMENT_DISPOSITIONS.md` records dispositions for the 12-finding source sweep. Fixed: BouncyCastle 1.78.1 → 1.86 (OSV: 5 advisories for 1.78.1, 0 for 1.86; Argon2 KAT pins reference outputs) and Android 12+ device-transfer exclusion via `data_extraction_rules.xml` plus `fullBackupContent="false"` (`allowBackup="false"` alone did not block phone-to-phone transfer); `ExportedService` lint suppressed with rationale. Also verified the S24's Play-installed Comsend certificate and added it alongside the sideload certificate in `ServiceIdentityRules` (CPD's installed certificate already matched). Re-scan with Echo Chamber: findings fell from 12 to 9; the remaining 9 are the accepted items in the dispositions document (exported launcher/identity components, custom-scheme deep link, no pinning/root/attestation/hook/emulator detection). T35 dependency check passes: 118 dependencies, no known OSV vulnerabilities.
 - **Review real-server checks:** **28 review checks** pass on CT106 using temporary docs instances and a loopback STARTTLS SMTP sink (script `/root/webauth_round8_review_real_tests.py`, log alongside), including rejection of malformed server document identifiers. The **38 round-8 regression checks** passed before the old live-email script was guarded against accidental reruns. The review suite sends **no live email**, so it creates no mail-gateway bounce notices in `ian@` or `admin@webauth.com.au`.
 - **Vault server tests:** **55 tests run, 54 pass, 1 skipped** via `./venv/bin/python -m unittest discover -s tests` on CT106, including the new `AccountDeletionForeignKeyTest` and a corrected pre-existing tombstone test call. The account-deletion fix is detailed under D-58 in `docs/DEFECT_REGISTER.md`.
 - **Physical S24 (SM-S928B, Android 17 / API 37) end-to-end run:** passed with an isolated signed release build `au.com.webauth.e2e` (same source/certificate, `applicationIdSuffix ".e2e"`) because the S24's installed Play build is signed with the Google Play App Signing certificate (`b4f4dcf9…`), which a local upload-key signed APK (`c69d59c3…`) cannot replace in place; uninstalling would erase the production app's vault pairing data (`allowBackup=false`). The installed production app remains **1.13.1 (62)** and untouched. Verified on the S24: pair with a one-time admin code, create a new vault, Room cutover, add/search/delete a login, biometric enable (fingerprint prompt), biometric unlock, passphrase unlock after relaunch, upload/sign a PDF with selfie capture, verify PAdES valid/hash unchanged/photo captured, download the signed PDF, create/view/revoke a privileged legal QR share, delete the QA vault account and return to the Pair screen. The QA account had no real mailbox, so the post-signing email delivery correctly reported failure; the app kept the signed document and reported the delivery failure. After the run, the QA test document/share/operation rows were removed from `webauth-docs` and the QA account from `webauth-vault`; backups are in `/root/webauth-round11-backup-20261220/`. The public verify page returned HTTP 200 in headless Chromium (`Registered document — Certificate Verification`); full web magic-link sign-in was not exercised because the QA account has no mailbox.

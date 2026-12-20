@@ -18,6 +18,8 @@
 
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -151,7 +153,8 @@
              the caller package and signing certificate in IdentityService. -->
         <service
             android:name=".IdentityService"
-            android:exported="true">
+            android:exported="true"
+            tools:ignore="ExportedService">
             <intent-filter>
                 <action android:name="au.com.webauth.IDENTITY" />
             </intent-filter>

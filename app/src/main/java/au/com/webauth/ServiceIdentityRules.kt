@@ -140,16 +140,18 @@ object ServiceIdentityRules {
 
     // Signing-certificate SHA-256 fingerprints, hex without separators.
     //
-    // These are the certificates on the reviewed sideload/release builds. If an
-    // app ships through Google Play with Play App Signing, installed copies are
-    // signed with the Play "App signing key", NOT the upload key: ADD that
-    // fingerprint (Play Console > Setup > App integrity) to the set below, or
+    // These are the certificates on the reviewed sideload/release builds plus the
+    // Google Play app-signing certificate installed on the test S24 (verified
+    // 2026-12-20). If an app ships through Google Play with Play App Signing,
+    // installed copies are signed with the Play "App signing key", NOT the upload
+    // key: add that fingerprint (Play Console > Setup > App integrity) here, or
     // the Play-installed app will be refused.
     private const val COMSEND_CERT = "84288A0ADBFC6CB3BB3ED3D5B3364BA9ABE3521B12AF6C3E61A8C6625D4849A2"
+    private const val COMSEND_PLAY_CERT = "AF9FB764D432EEB2335A7498DAEE93DE8EBEB127AFF51CAB202BA0E5BE78C027"
     private const val CPD_CERT = "B46D37BE7376D7D9D4CFBFAF70839BE5CB353AB248D612F0BFCA60050D4A6F94"
 
     val ALLOWED_PACKAGES = mapOf(
-        COMSEND_PACKAGE to setOf(COMSEND_CERT),
+        COMSEND_PACKAGE to setOf(COMSEND_CERT, COMSEND_PLAY_CERT),
         CPD_PACKAGE to setOf(CPD_CERT),
     )
 

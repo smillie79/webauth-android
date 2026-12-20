@@ -226,3 +226,24 @@ release/AAB builds pass; coverage 38.5% line / 29.0% branch (39.1% instruction, 
   propagation remains open.
 - Production remains **HOLD**: no tag, Play or `/source/` publication. Remaining gates: fresh external review
   sign-off, Play-signed upgrade smoke, web mailbox/magic-link E2E and docs-service deletion propagation.
+
+## Security assessment response verification (2026-12-20)
+
+- **KAT before/after dependency upgrade:** the new `VaultCryptoTest.argon2idMatchesReferenceKnownAnswers` passed on
+  BouncyCastle 1.78.1 before the upgrade and again on 1.86; both pinned outputs match the reference Argon2id v1.3.
+- **OSV:** 5 advisories for `org.bouncycastle:bcprov-jdk18on:1.78.1`, 0 for `1.86`; Echo Chamber T35 checks 118
+  dependencies and reports no known OSV vulnerabilities.
+- **Build tooling:** BouncyCastle 1.86 ships Java 25 multi-release classes (major 69); JaCoCo was pinned to 0.8.16 in
+  both AGP's `android.jacoco.version` and the Gradle test JaCoCo extension, fixing debug instrumentation transforms.
+- **Tests after fixes:** 168 JVM unit tests pass; 135 instrumentation tests pass on API 34 (default and kill switch),
+  API 26 (default and kill switch) and API 36 (default). `lintDebug` passes; signed release APK and AAB build with
+  release key `C69D59C3…51321E` and manifest `allowBackup=false`, `fullBackupContent=false`,
+  `dataExtractionRules=@xml/data_extraction_rules`, `usesCleartextTraffic=false`.
+- **Companion pin check:** S24 Play-installed Comsend 0.9.77 uses Google Play app-signing certificate
+  `AF9FB764D432EEB2335A7498DAEE93DE8EBEB127AFF51CAB202BA0E5BE78C027` (added to `ServiceIdentityRules` alongside the
+  sideload certificate); Play-installed CPD Points matched the existing `B46D37BE…4A6F94` pin.
+- **Echo Chamber re-scan:** findings fell from 12 to 9 (BouncyCastle, `DataExtractionRules` and `ExportedService`
+  lint findings resolved); the remaining 9 are exactly the accepted items in
+  `docs/SECURITY_ASSESSMENT_DISPOSITIONS.md`. Executor controls 11/11; T35 PASS; scan remains `FAILED` only because
+  accepted findings have no machine disposition, awaiting release-owner sign-off.
+- Production remains **HOLD**; no tag, Play or `/source/` publication.

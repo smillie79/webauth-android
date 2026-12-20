@@ -10,7 +10,11 @@ class ServiceIdentityRulesTest {
 
     @Test fun releaseBuildAcceptsOnlyThePublishedCertificate() {
         val comsend = "84288A0ADBFC6CB3BB3ED3D5B3364BA9ABE3521B12AF6C3E61A8C6625D4849A2"
+        val comsendPlay = "AF9FB764D432EEB2335A7498DAEE93DE8EBEB127AFF51CAB202BA0E5BE78C027"
+        val cpdPlay = "B46D37BE7376D7D9D4CFBFAF70839BE5CB353AB248D612F0BFCA60050D4A6F94"
         assertTrue(ServiceIdentityRules.isPackageAllowed("au.com.comsend.mobile", comsend, false))
+        assertTrue(ServiceIdentityRules.isPackageAllowed("au.com.comsend.mobile", comsendPlay, false))
+        assertTrue(ServiceIdentityRules.isPackageAllowed("au.com.whiterabbit.learn", cpdPlay, false))
         assertFalse(ServiceIdentityRules.isPackageAllowed("au.com.comsend.mobile", "00".repeat(32), false))
         assertFalse(ServiceIdentityRules.isPackageAllowed("com.example.other", comsend, false))
     }

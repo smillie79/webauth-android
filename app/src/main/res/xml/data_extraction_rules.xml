@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  allowBackup="false" stops cloud backup, but from Android 12 it does not stop
+  device-to-device transfer. Without these rules a phone migration would copy
+  the pairing, Room vault store and journals to the new phone while the
+  Keystore keys stay behind, leaving a half-paired device. Nothing transfers;
+  the new phone pairs afresh.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" />
+        <exclude domain="file" />
+        <exclude domain="database" />
+        <exclude domain="sharedpref" />
+        <exclude domain="external" />
+    </device-transfer>
+</data-extraction-rules>

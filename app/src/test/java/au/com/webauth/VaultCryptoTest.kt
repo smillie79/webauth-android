@@ -194,4 +194,22 @@ class VaultCryptoTest {
         )
     }
 
+    /**
+     * Known answers from the reference Argon2 implementation (libargon2 via
+     * argon2-cffi 25.1.0, Argon2id v1.3). Every existing vault key is derived
+     * this way, so a BouncyCastle upgrade that changed one output byte would
+     * lock users out of their vaults. This test must keep passing unchanged.
+     */
+    @Test
+    fun argon2idMatchesReferenceKnownAnswers() {
+        val salt = ByteArray(16) { it.toByte() }
+        assertEquals(
+            "0d1a3c6523c8f06e4e0af9c515aa5b5448cfebd6838f2d52c3d8b6ef8ddc3c2e",
+            hex(VaultCrypto.deriveMasterKey("correct horse battery staple", KdfConfig(salt = salt))),
+        )
+        assertEquals(
+            "119371a2a5f0aba1cf0a2c57d18722657cbcd9d119d1fdbdd6999222fa42d3ea",
+            hex(VaultCrypto.deriveMasterKey("cafe\u0301 vault 2026", KdfConfig(salt = salt, parallelism = 4))),
+        )
+    }
 }
