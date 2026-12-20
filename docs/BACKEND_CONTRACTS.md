@@ -201,9 +201,13 @@ Every operation bound to authenticated account/vault; account change or vault ro
   The vault proxy also forwards `POST /v1/documents/{doc_id}/delivery/retry`.
 - **Signing-photo enforcement:** `/api/mobile/documents/sign` independently rejects a missing/empty/unreadable photo
   (422 `signing photo required`/400).
-- **Document revisions (D-26):** `documents.revision` defaults to 1 (existing rows migrated); `update_document_signature`
-  increments it; list/get/verify include `revision`; signed-download responses include `X-WebAuth-Document-Revision`.
-  The Android client requires that header and publishes completed downloads atomically under a revision/digest guard.
+- **Document revisions and identifiers (D-26/D-55/D-57):** `documents.revision` defaults to 1 (existing rows migrated);
+  `update_document_signature` increments it; list/get/verify include `revision`; signed-download responses include
+  `X-WebAuth-Document-Revision`. Server document routes validate the server-issued UUID identifier contract
+  (`400 invalid document id`). The Android client requires the revision header, stores completed downloads at immutable
+  account/document/revision paths, verifies the physical digest before trusting an idempotent record and before
+  offering a file for forwarding (`resolvePublishedDocument`), and removes only unreferenced files during cleanup.
+  Client filenames are SHA-256-derived, so distinct identifiers/accounts cannot collide.
 - **Transactional delivery outbox (P1-20, §3.2.6–10):** `delivery_outbox` and `delivery_attempts` are created by
   `db.init_db()`. Signing commits document + outbox (`QUEUED`, stable `delivery_id`, stable Message-ID, signed path,
   recipient, mode) + operation completion atomically; no email is sent before that commit. A background worker claims
@@ -222,11 +226,11 @@ Every operation bound to authenticated account/vault; account change or vault ro
   `reconcileSigningDelivery` with monotonic state validation (new delivery ID accepted only after FAILED).
   `SigningOutcomeMessages.signed` maps queued/sending, accepted, delivery-unknown and failed evidence, and the
   document list labels queued/sending/unconfirmed delivery.
-- **Verification (2026-12-20):** 38 round-8 regression checks + 27 review-follow-up real-server checks pass on CT106.
-  Scripts/logs: `/root/webauth_round8_real_tests.py` (+ `.log`), `/root/webauth_round8_review_real_tests.py`
-  (+ `.log`). The review suite runs signing tests against temporary docs instances using a closed loopback SMTP port
-  or a loopback STARTTLS SMTP sink (no live email), forces SMTP failure with a separate DB, verifies signed
-  document/download/status/retry semantics, verifies provider-log reconciliation without resend, SIGKILLs the
-  temporary docs service after document commit and verifies SIGNED recovery, exercises startup/status PROCESSING
-  reconciliation, and proves S-2 stale-epoch retry ordering. The older regression script is guarded against
-  accidental live-email reruns.
+- **Verification (2026-12-20):** 38 round-8 regression checks + 28 review-follow-up real-server checks pass on CT106
+  (66 total). Scripts/logs: `/root/webauth_round8_real_tests.py` (+ `.log`),
+  `/root/webauth_round8_review_real_tests.py` (+ `.log`). The review suite runs signing tests against temporary docs
+  instances using a closed loopback SMTP port or a loopback STARTTLS SMTP sink (no live email), forces SMTP failure
+  with a separate DB, verifies signed document/download/status/retry semantics, verifies provider-log reconciliation
+  without resend, SIGKILLs the temporary docs service after document commit and verifies SIGNED recovery, exercises
+  startup/status PROCESSING reconciliation, proves S-2 stale-epoch retry ordering, and rejects malformed document
+  identifiers with 400. The older regression script is guarded against accidental live-email reruns.

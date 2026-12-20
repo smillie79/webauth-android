@@ -3,8 +3,10 @@ package au.com.webauth
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import au.com.webauth.consistency.OperationScope
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -59,5 +61,45 @@ class DocumentFileStoreInstrumentedTest {
         val store = DocumentFileStore(context)
         val error = runCatching { store.signedDocumentFile("../escape.pdf") }.exceptionOrNull()
         assertTrue(error is IllegalStateException)
+    }
+
+    @Test
+    fun publishedPathsAreDistinctOnDiskAndCleanupPreservesCommittedReference() {
+        val store = DocumentFileStore(context)
+        val account = OperationScope("files@example.test", "signing:v1")
+        val dotted = store.publishedDocumentFile(account, "abc.123", 12)
+        val plain = store.publishedDocumentFile(account, "abc123", 12)
+        val otherAccount = store.publishedDocumentFile(
+            OperationScope("other@example.test", "signing:v1"),
+            "abc.123",
+            12,
+        )
+        dotted.writeText("dotted")
+        plain.writeText("plain")
+        otherAccount.writeText("other")
+        try {
+            assertNotEquals(dotted.canonicalPath, plain.canonicalPath)
+            assertNotEquals(dotted.canonicalPath, otherAccount.canonicalPath)
+            val oldTime = System.currentTimeMillis() - 10_000L
+            listOf(dotted, plain, otherAccount).forEach { it.setLastModified(oldTime) }
+            store.cleanStaleDocuments(
+                nowMillis = System.currentTimeMillis(),
+                ageMillis = 0,
+                referencedPaths = setOf(dotted.path),
+            )
+            assertTrue("committed reference must be kept regardless of age", dotted.exists())
+            assertFalse("unreferenced colliding identifier file is cleaned", plain.exists())
+            assertFalse("other account's unreferenced file is cleaned", otherAccount.exists())
+            store.cleanStaleDocuments(
+                nowMillis = System.currentTimeMillis(),
+                ageMillis = 0,
+                referencedPaths = emptySet(),
+            )
+            assertFalse(dotted.exists())
+        } finally {
+            dotted.delete()
+            plain.delete()
+            otherAccount.delete()
+        }
     }
 }

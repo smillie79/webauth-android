@@ -50,7 +50,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.UUID
 import au.com.webauth.data.FileDigest
 import au.com.webauth.data.PriorSigning
 import au.com.webauth.data.SigningOutcomeMessages
@@ -150,7 +149,20 @@ class DocumentsActivity : AppCompatActivity() {
             withContext(Dispatchers.IO) {
                 val now = System.currentTimeMillis()
                 fileStore.cleanStaleSelfies(now)
-                fileStore.cleanStaleDocuments(now)
+                // D-55: keep every file referenced by a committed publication
+                // record; clean only unreferenced orphans/stale downloads.
+                val store = VaultStore(this@DocumentsActivity)
+                val scope = store.signingScope()
+                if (scope != null) {
+                    val referenced = runCatching {
+                        store.repository.publishedDocumentsForAccount(scope.accountId)
+                            .map { it.localPath }
+                            .toSet()
+                    }.getOrNull()
+                    if (referenced != null) {
+                        fileStore.cleanStaleDocuments(now, referencedPaths = referenced)
+                    }
+                }
                 fileStore.cleanStalePendingUploads(now)
             }
         }
@@ -998,8 +1010,9 @@ class DocumentsActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val file = withContext(Dispatchers.IO) {
-                    val safeId = DocumentFileStore.safeComponent(shareId.ifBlank { shareToken }, "shared")
-                    val target = fileStore.signedDocumentFile("received-$safeId.pdf")
+                    // D-57: account-isolated, digest-derived path (no filtered-ID collisions).
+                    val account = VaultStore(this@DocumentsActivity).signingScope()?.accountId
+                    val target = fileStore.sharedDocumentFile(account, shareId.ifBlank { shareToken })
                     VaultApi.downloadSharedDocumentToFile(authToken, shareToken, target, validator = { PdfRendererDocumentValidator.validate(it) })
                 }
                 shareStatusView.text = ""
@@ -1555,15 +1568,16 @@ class DocumentsActivity : AppCompatActivity() {
         lifecycleScope.launch {
             var tempFile: File? = null
             try {
-                // D-26: never use a server-supplied filename as a path. Download
-                // completes to a unique temp sibling, then the authoritative
-                // revision is checked and the file atomically published.
-                val safeId = DocumentFileStore.safeComponent(doc.id, "document")
-                val finalFile = fileStore.signedDocumentFile("$safeId.pdf")
-                val temp = File(
-                    finalFile.parentFile,
-                    ".${finalFile.name}.${UUID.randomUUID()}.part",
-                )
+                // D-26/D-55/D-57: never use a server-supplied filename as a
+                // path. Download to a unique temp, check the authoritative
+                // revision and digest, then publish to an immutable
+                // account/document/revision path before committing the record.
+                val store = VaultStore(this@DocumentsActivity)
+                // R-3: documents belong to the account (like signing records, Q-7),
+                // so their publication record must not depend on the vault key.
+                val scope = store.signingScope()
+                    ?: throw IllegalStateException("Account identity unavailable; cannot save the document.")
+                val temp = fileStore.newDownloadTempFile()
                 tempFile = temp
                 val downloaded = withContext(Dispatchers.IO) {
                     temp.parentFile?.mkdirs()
@@ -1584,11 +1598,9 @@ class DocumentsActivity : AppCompatActivity() {
                     else -> throw IllegalStateException(DownloadRevisionPolicy.message(verdict))
                 }
                 val digest = withContext(Dispatchers.IO) { FileDigest.sha256Hex(downloaded.file) }
-                val store = VaultStore(this@DocumentsActivity)
-                // R-3: documents belong to the account (like signing records, Q-7),
-                // so their publication record must not depend on the vault key.
-                val scope = store.signingScope()
-                    ?: throw IllegalStateException("Account identity unavailable; cannot save the document.")
+                val finalFile = withContext(Dispatchers.IO) {
+                    fileStore.publishedDocumentFile(scope, doc.id, revision)
+                }
                 val outcome = withContext(Dispatchers.IO) {
                     store.repository.publishDownloadedDocument(
                         scope = scope,
@@ -1605,10 +1617,33 @@ class DocumentsActivity : AppCompatActivity() {
                     showFeedback(it)
                     return@launch
                 }
+                // D-55: resolve the committed database reference and verify the
+                // physical file digest before offering it for forwarding. Never
+                // share the pre-publication path or trust existence alone.
+                val committedFile = withContext(Dispatchers.IO) {
+                    when (val resolved = store.repository.resolvePublishedDocument(scope, doc.id)) {
+                        is VaultRepository.PublishedDocumentResolution.Verified -> {
+                            if (resolved.revision != revision ||
+                                !resolved.contentDigest.equals(digest, ignoreCase = true)
+                            ) {
+                                throw IllegalStateException(
+                                    "The committed document changed; download it again.",
+                                )
+                            }
+                            File(resolved.localPath)
+                        }
+                        VaultRepository.PublishedDocumentResolution.NotFound -> throw IllegalStateException(
+                            "The saved document is no longer recorded; download it again.",
+                        )
+                        is VaultRepository.PublishedDocumentResolution.IntegrityFailure -> throw IllegalStateException(
+                            resolved.reason,
+                        )
+                    }
+                }
                 val uri = androidx.core.content.FileProvider.getUriForFile(
                     this@DocumentsActivity,
                     "${packageName}.fileprovider",
-                    finalFile,
+                    committedFile,
                 )
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "application/pdf"

@@ -14,6 +14,7 @@ import au.com.webauth.consistency.DeliveryState
 import au.com.webauth.consistency.SigningState
 import au.com.webauth.consistency.StorageAuthorityState
 import au.com.webauth.data.AuthorityStateResult
+import au.com.webauth.data.FileDigest
 import au.com.webauth.data.MigrationCheck
 import au.com.webauth.data.SigningOperationEntity
 import au.com.webauth.data.VaultRepository
@@ -32,6 +33,8 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 /**
@@ -334,6 +337,128 @@ class D23ProcessDeathInstrumentedTest {
             }
         } finally {
             db.close()
+        }
+    }
+
+    /**
+     * D-55/R-2: kill the process after the immutable revision-2 file is on disk
+     * but before the publication transaction commits. The committed revision-1
+     * record and file must remain intact; the orphan revision-2 file is cleaned
+     * independently, and publication completes on retry.
+     */
+    @Test
+    fun killedAfterDocumentFilePublicationBeforeCommitKeepsCommittedRevision() {
+        val oldFile = CrashScenarios.publicationFile(context, 1)
+        val newFile = CrashScenarios.publicationFile(context, 2)
+        oldFile.delete()
+        newFile.delete()
+        var staged: File? = null
+        try {
+            prepare { repo, _ ->
+                oldFile.parentFile?.mkdirs()
+                oldFile.writeText(CrashScenarios.publicationContent(1))
+                val digest1 = FileDigest.sha256Hex(oldFile)
+                assertEquals(
+                    VaultRepository.PublicationResult.Published,
+                    repo.publishDownloadedDocument(
+                        scope = CrashScenarios.publicationScope,
+                        documentId = CrashScenarios.DOCUMENT_ID,
+                        revision = 1,
+                        authoritativeRevision = 1,
+                        digest = digest1,
+                        localPath = oldFile.path,
+                    ) {
+                        oldFile.writeText(CrashScenarios.publicationContent(1))
+                    },
+                )
+            }
+
+            killVictimInside(CrashScenarios.DOCUMENT_PUBLISH)
+            assertTrue("victim must have published the immutable file before dying", newFile.isFile)
+            assertEquals(CrashScenarios.publicationContent(2), newFile.readText())
+            assertEquals(CrashScenarios.publicationContent(1), oldFile.readText())
+
+            val db = openDb()
+            try {
+                runBlocking {
+                    val repo = VaultRepository(db)
+                    val record = db.documentPublicationDao().find(
+                        CrashScenarios.publicationScope.accountId,
+                        CrashScenarios.publicationScope.vaultId,
+                        CrashScenarios.DOCUMENT_ID,
+                    )
+                    assertNotNull(record)
+                    assertEquals(1, record!!.revision)
+                    assertEquals(oldFile.path, record.localPath)
+                    val resolved = repo.resolvePublishedDocument(
+                        CrashScenarios.publicationScope,
+                        CrashScenarios.DOCUMENT_ID,
+                    )
+                    assertTrue(
+                        "committed reference must still resolve to revision 1",
+                        resolved is VaultRepository.PublishedDocumentResolution.Verified &&
+                            resolved.revision == 1 && resolved.localPath == oldFile.path,
+                    )
+
+                    val fileStore = DocumentFileStore(context)
+                    fileStore.cleanStaleDocuments(
+                        nowMillis = System.currentTimeMillis(),
+                        ageMillis = 0,
+                        referencedPaths = setOf(oldFile.path),
+                    )
+                    assertFalse("unreferenced revision-2 orphan must be cleaned", newFile.exists())
+                    assertTrue("committed revision-1 file must be preserved", oldFile.exists())
+
+                    staged = File(context.cacheDir, ".d23-retry-${UUID.randomUUID()}.part").apply {
+                        writeText(CrashScenarios.publicationContent(2))
+                    }
+                    val digest2 = FileDigest.sha256Hex(staged!!)
+                    val retry = repo.publishDownloadedDocument(
+                        scope = CrashScenarios.publicationScope,
+                        documentId = CrashScenarios.DOCUMENT_ID,
+                        revision = 2,
+                        authoritativeRevision = 2,
+                        digest = digest2,
+                        localPath = newFile.path,
+                    ) {
+                        newFile.parentFile?.mkdirs()
+                        Files.move(
+                            staged!!.toPath(),
+                            newFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    }
+                    assertEquals(VaultRepository.PublicationResult.Published, retry)
+                    val updated = db.documentPublicationDao().find(
+                        CrashScenarios.publicationScope.accountId,
+                        CrashScenarios.publicationScope.vaultId,
+                        CrashScenarios.DOCUMENT_ID,
+                    )!!
+                    assertEquals(2, updated.revision)
+                    assertEquals(newFile.path, updated.localPath)
+                    val resolved2 = repo.resolvePublishedDocument(
+                        CrashScenarios.publicationScope,
+                        CrashScenarios.DOCUMENT_ID,
+                    )
+                    assertTrue(
+                        resolved2 is VaultRepository.PublishedDocumentResolution.Verified &&
+                            resolved2.revision == 2 && resolved2.localPath == newFile.path,
+                    )
+                    fileStore.cleanStaleDocuments(
+                        nowMillis = System.currentTimeMillis(),
+                        ageMillis = 0,
+                        referencedPaths = setOf(newFile.path),
+                    )
+                    assertFalse("superseded unreferenced revision-1 file is cleaned later", oldFile.exists())
+                    assertTrue("committed revision-2 file is preserved", newFile.exists())
+                }
+            } finally {
+                db.close()
+            }
+        } finally {
+            staged?.delete()
+            oldFile.delete()
+            newFile.delete()
         }
     }
 }

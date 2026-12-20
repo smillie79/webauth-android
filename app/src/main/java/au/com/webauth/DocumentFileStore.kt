@@ -3,8 +3,11 @@ package au.com.webauth
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import au.com.webauth.consistency.DocumentIdentifierPolicy
+import au.com.webauth.consistency.OperationScope
 import java.io.File
 import java.io.InputStream
+import java.security.MessageDigest
 import java.util.UUID
 
 data class StagedDocument(
@@ -26,6 +29,12 @@ class DocumentFileStore(private val context: Context) {
     fun newPendingFile(prefix: String): File {
         val dir = pendingDirectory().apply { mkdirs() }
         return File(dir, "$prefix${System.currentTimeMillis()}-${UUID.randomUUID()}.bin")
+    }
+
+    /** Unique temporary download target; moved to its immutable path only after validation. */
+    fun newDownloadTempFile(): File {
+        val dir = File(cacheDir, SIGNED_DIR).apply { mkdirs() }
+        return File(dir, ".download-${UUID.randomUUID()}.part")
     }
 
     fun stageDocument(uri: Uri): StagedDocument {
@@ -62,6 +71,28 @@ class DocumentFileStore(private val context: Context) {
     fun signedDocumentFile(filename: String): File {
         val dir = File(cacheDir, SIGNED_DIR)
         return targetInside(dir, filename)
+    }
+
+    /**
+     * D-55/D-57: every downloaded revision has its own immutable path derived
+     * from the complete account scope, document identifier and revision. Two
+     * identifiers such as "abc.123" and "abc123" cannot collide, and an older
+     * revision is never overwritten by a newer publication.
+     */
+    fun publishedDocumentFile(scope: OperationScope, documentId: String, revision: Int): File {
+        require(revision > 0) { "revision must be positive" }
+        val relative = publishedDocumentRelativePath(scope, documentId, revision)
+        val target = File(File(cacheDir, SIGNED_DIR), relative).canonicalFile
+        val parent = target.parentFile ?: throw IllegalStateException("Invalid document path.")
+        return targetInside(parent, target.name)
+    }
+
+    /** Account-isolated path for a downloaded shared PDF. */
+    fun sharedDocumentFile(accountId: String?, shareId: String): File {
+        val relative = sharedDocumentRelativePath(accountId, shareId)
+        val target = File(File(cacheDir, SIGNED_DIR), relative).canonicalFile
+        val parent = target.parentFile ?: throw IllegalStateException("Invalid shared document path.")
+        return targetInside(parent, target.name)
     }
 
     fun deletePendingFile(path: String?) {
@@ -102,11 +133,39 @@ class DocumentFileStore(private val context: Context) {
         }?.forEach { it.delete() }
     }
 
-    fun cleanStaleDocuments(nowMillis: Long, ageMillis: Long = ONE_DAY_MS) {
+    /**
+     * D-55: remove stale files under signed-documents/ only when no committed
+     * publication record references them. Referenced immutable revision files
+     * are preserved regardless of age; orphans from an interrupted publication
+     * are removed independently on a later pass.
+     */
+    fun cleanStaleDocuments(
+        nowMillis: Long,
+        ageMillis: Long = ONE_DAY_MS,
+        referencedPaths: Set<String> = emptySet(),
+    ) {
+        val root = File(cacheDir, SIGNED_DIR)
+        if (!root.isDirectory) return
+        val referenced = referencedPaths.mapNotNull { path ->
+            runCatching { File(path).canonicalPath }.getOrNull()
+        }.toSet()
         val cutoff = nowMillis - ageMillis
-        File(cacheDir, SIGNED_DIR).listFiles { file ->
-            file.isFile && file.name.endsWith(".pdf") && file.lastModified() < cutoff
-        }?.forEach { it.delete() }
+        val candidates = mutableListOf<File>()
+        root.walkTopDown().forEach { file ->
+            if (file.isFile && (file.name.endsWith(".pdf") || file.name.endsWith(".part"))) {
+                candidates.add(file)
+            }
+        }
+        for (file in candidates) {
+            val canonical = runCatching { file.canonicalPath }.getOrNull() ?: continue
+            if (canonical in referenced) continue
+            if (file.lastModified() <= cutoff) file.delete()
+        }
+        root.walkBottomUp().forEach { file ->
+            if (file.isDirectory && file != root && file.listFiles()?.isEmpty() == true) {
+                file.delete()
+            }
+        }
     }
 
     companion object {
@@ -115,10 +174,33 @@ class DocumentFileStore(private val context: Context) {
         private const val ONE_HOUR_MS = 60 * 60 * 1000L
         private const val ONE_DAY_MS = 24 * 60 * 60 * 1000L
 
-        fun safeComponent(value: String, fallback: String): String =
-            value.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
-                .take(80)
-                .ifBlank { fallback }
+        private fun sha256Hex(value: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(value.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+
+        fun accountDirectoryName(accountId: String, vaultId: String): String =
+            "account-" + sha256Hex("${accountId.trim().lowercase()}\u0000$vaultId")
+
+        fun documentDirectoryName(documentId: String): String =
+            "document-" + sha256Hex(documentId)
+
+        fun publishedDocumentRelativePath(
+            scope: OperationScope,
+            documentId: String,
+            revision: Int,
+        ): String {
+            DocumentIdentifierPolicy.requireValid(documentId)
+            require(revision > 0) { "revision must be positive" }
+            return "accounts/${accountDirectoryName(scope.accountId, scope.vaultId)}/" +
+                "documents/${documentDirectoryName(documentId)}/revision-$revision.pdf"
+        }
+
+        fun sharedDocumentRelativePath(accountId: String?, shareId: String): String {
+            require(shareId.isNotBlank()) { "shareId must not be blank" }
+            return "accounts/${accountDirectoryName(accountId.orEmpty(), "shares")}/" +
+                "shared/${sha256Hex(shareId)}.pdf"
+        }
 
         fun targetInside(directory: File, filename: String): File {
             directory.mkdirs()

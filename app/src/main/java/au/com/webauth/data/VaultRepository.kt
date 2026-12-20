@@ -9,6 +9,7 @@ import au.com.webauth.consistency.DeletionState
 import au.com.webauth.consistency.DeletionStateMachine
 import au.com.webauth.consistency.DeliveryState
 import au.com.webauth.consistency.DeliveryStateMachine
+import au.com.webauth.consistency.DocumentIdentifierPolicy
 import au.com.webauth.consistency.DocumentRevisionPolicy
 import au.com.webauth.consistency.ItemVersionDecision
 import au.com.webauth.consistency.ItemVersionPolicy
@@ -27,6 +28,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 /**
@@ -112,6 +114,18 @@ class VaultRepository(
         data object Superseded : PublicationResult
         data object DigestConflict : PublicationResult
         data class PersistenceFailed(val error: Throwable) : PublicationResult
+    }
+
+    /** D-55: a committed publication is only safe to share after its file digest is verified. */
+    sealed interface PublishedDocumentResolution {
+        data class Verified(
+            val localPath: String,
+            val revision: Int,
+            val contentDigest: String,
+        ) : PublishedDocumentResolution
+
+        data object NotFound : PublishedDocumentResolution
+        data class IntegrityFailure(val reason: String) : PublishedDocumentResolution
     }
 
     sealed interface MigrationResult {
@@ -2422,10 +2436,23 @@ class VaultRepository(
         }
     }
 
+    private fun fileDigestMatches(localPath: String, expectedDigest: String): Boolean {
+        if (expectedDigest.isBlank()) return false
+        val file = File(localPath)
+        if (!file.isFile) return false
+        val actual = runCatching { FileDigest.sha256Hex(file) }.getOrNull() ?: return false
+        return actual.equals(expectedDigest, ignoreCase = true)
+    }
+
     /**
-     * D-26: revision-guarded publication of a completed download. The revision
-     * check, atomic file replacement and publication metadata update run under
-     * one repository lock so an older download cannot overwrite a newer one.
+     * D-26/D-55: revision-guarded publication of a completed download.
+     *
+     * The caller downloads to a unique temp file and supplies an immutable,
+     * revision-specific [localPath]. The validated file is persisted at that
+     * path before the database reference commits. If the process dies between
+     * file publication and commit, the previous revision record and its file
+     * remain intact; the new file is unreferenced and can be cleaned later.
+     * [publishFile] is never asked to overwrite a committed revision's path.
      */
     suspend fun publishDownloadedDocument(
         scope: OperationScope,
@@ -2439,6 +2466,12 @@ class VaultRepository(
         if (revision <= 0) return@withContext PublicationResult.PersistenceFailed(
             IllegalArgumentException("Document revision must be positive."),
         )
+        if (!DocumentIdentifierPolicy.isValid(documentId)) return@withContext PublicationResult.PersistenceFailed(
+            IllegalArgumentException("Invalid document identifier."),
+        )
+        if (digest.isBlank()) return@withContext PublicationResult.PersistenceFailed(
+            IllegalArgumentException("Document digest must not be blank."),
+        )
         try {
             mutex.withLock {
                 db.withTransaction {
@@ -2451,6 +2484,20 @@ class VaultRepository(
                         PublicationDecision.Superseded -> PublicationResult.Superseded
                         PublicationDecision.DigestConflict -> PublicationResult.DigestConflict
                         PublicationDecision.Publish -> {
+                            if (existing != null && existing.localPath == localPath) {
+                                throw IllegalStateException(
+                                    "Document publication path must be revision-specific.",
+                                )
+                            }
+                            // D-55: the immutable file is written before the DB
+                            // reference commits. A crash here leaves the old
+                            // committed file and record untouched.
+                            publishFile()
+                            if (!fileDigestMatches(localPath, digest)) {
+                                throw IllegalStateException(
+                                    "Published document digest did not match the validated download.",
+                                )
+                            }
                             db.documentPublicationDao().upsert(
                                 DocumentPublicationEntity(
                                     accountId = scope.accountId,
@@ -2463,18 +2510,43 @@ class VaultRepository(
                                 ),
                             )
                             faults.beforeCommit("document_publish")
-                            // R-2: replace the file only after every database step
-                            // has succeeded, as the last action before commit. If a
-                            // database step fails, the file is untouched and the
-                            // record still matches it; replacing first could leave a
-                            // newer file under an older record, which a late older
-                            // download could then overwrite.
-                            publishFile()
                             PublicationResult.Published
                         }
                         PublicationDecision.Idempotent -> {
-                            if (!java.io.File(localPath).isFile) publishFile()
-                            PublicationResult.Idempotent
+                            val current = existing ?: throw IllegalStateException(
+                                "Document publication record disappeared.",
+                            )
+                            if (current.localPath == localPath) {
+                                // Never trust existence alone: a damaged file must
+                                // be repaired from the validated incoming download
+                                // before it can be offered for forwarding.
+                                if (!fileDigestMatches(localPath, digest)) {
+                                    publishFile()
+                                    if (!fileDigestMatches(localPath, digest)) {
+                                        throw IllegalStateException(
+                                            "Published document digest did not match the validated download.",
+                                        )
+                                    }
+                                }
+                                PublicationResult.Idempotent
+                            } else {
+                                // Migrate a legacy/mutable path to the immutable
+                                // revision path. Writing the new path cannot touch
+                                // the old committed file if the process dies.
+                                if (!fileDigestMatches(localPath, digest)) {
+                                    publishFile()
+                                    if (!fileDigestMatches(localPath, digest)) {
+                                        throw IllegalStateException(
+                                            "Published document digest did not match the validated download.",
+                                        )
+                                    }
+                                }
+                                db.documentPublicationDao().upsert(
+                                    current.copy(localPath = localPath, updatedAt = clock()),
+                                )
+                                faults.beforeCommit("document_publish")
+                                PublicationResult.Idempotent
+                            }
                         }
                     }
                 }
@@ -2489,6 +2561,42 @@ class VaultRepository(
     suspend fun publishedDocument(scope: OperationScope, documentId: String): DocumentPublicationEntity? =
         withContext(Dispatchers.IO) {
             db.documentPublicationDao().find(scope.accountId, scope.vaultId, documentId)
+        }
+
+    /** D-55: resolve the committed publication and verify the physical file digest before sharing. */
+    suspend fun resolvePublishedDocument(
+        scope: OperationScope,
+        documentId: String,
+    ): PublishedDocumentResolution = withContext(Dispatchers.IO) {
+        val record = db.documentPublicationDao().find(scope.accountId, scope.vaultId, documentId)
+            ?: return@withContext PublishedDocumentResolution.NotFound
+        val file = File(record.localPath)
+        if (!file.isFile) {
+            return@withContext PublishedDocumentResolution.IntegrityFailure(
+                "The committed document file is missing.",
+            )
+        }
+        val actual = runCatching { FileDigest.sha256Hex(file) }.getOrNull()
+            ?: return@withContext PublishedDocumentResolution.IntegrityFailure(
+                "The committed document file could not be read.",
+            )
+        if (!actual.equals(record.contentDigest, ignoreCase = true)) {
+            return@withContext PublishedDocumentResolution.IntegrityFailure(
+                "The committed document file does not match its recorded digest.",
+            )
+        }
+        PublishedDocumentResolution.Verified(record.localPath, record.revision, record.contentDigest)
+    }
+
+    /** All publication references for an account, across legacy and account scopes (cleanup safety). */
+    suspend fun publishedDocuments(scope: OperationScope): List<DocumentPublicationEntity> =
+        withContext(Dispatchers.IO) {
+            db.documentPublicationDao().forScope(scope.accountId, scope.vaultId)
+        }
+
+    suspend fun publishedDocumentsForAccount(accountId: String): List<DocumentPublicationEntity> =
+        withContext(Dispatchers.IO) {
+            db.documentPublicationDao().forAccount(accountId)
         }
 
     suspend fun putMetadata(scope: OperationScope, key: String, value: String) =

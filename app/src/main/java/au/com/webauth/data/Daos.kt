@@ -79,6 +79,9 @@ interface DocumentPublicationDao {
     @Query("SELECT * FROM document_publications WHERE account_id = :accountId AND vault_id = :vaultId ORDER BY document_id")
     suspend fun forScope(accountId: String, vaultId: String): List<DocumentPublicationEntity>
 
+    @Query("SELECT * FROM document_publications WHERE account_id = :accountId ORDER BY vault_id, document_id")
+    suspend fun forAccount(accountId: String): List<DocumentPublicationEntity>
+
     @Upsert
     suspend fun upsert(publication: DocumentPublicationEntity)
 

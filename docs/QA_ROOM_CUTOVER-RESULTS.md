@@ -166,3 +166,21 @@ release/AAB builds pass; coverage 38.5% line / 29.0% branch (39.1% instruction, 
   coverage. Production remains HOLD pending a fresh review pass, physical-device hardware-biometric/API 26/end-to-end
   UI gates, further screen/activity coverage and D-42 component floors. No tag, Play or `/source/` publication has
   been made.
+
+## Round 10 review fixes verification (2026-12-20)
+
+- **Android:** 163 JVM unit tests and 113 instrumentation tests pass on API 34 emulator with the default cutover-on
+  build and with `-PwebauthRoomCutover=false`. Added D-55 immutable publication, physical-digest repair and
+  committed-reference resolution tests; D-56 scheduling-failure, serialized-queue and restart-durability tests;
+  D-57 colliding-identifier/account path and cleanup tests; and the genuine process-death scenario
+  `killedAfterDocumentFilePublicationBeforeCommitKeepsCommittedRevision` (kill after immutable revision-2 file
+  publication and before the database commit; old revision record/file stay intact and the orphan is cleaned).
+- **Real server (CT106):** **28 review checks** pass via `/root/webauth_round8_review_real_tests.py` (log alongside),
+  including server rejection of a malformed document identifier (400 `invalid document id`). The 38 regression
+  checks remain as before; the review suite sends no live email and produced zero new bounce notices.
+- **Server:** CT106 `webauth-docs` adds UUID document-ID validation (`_valid_document_id`) on document routes; backup
+  in `/root/webauth-round10-backup-20261220/` (plus prior round-9 backup). Services active and `/healthz` OK.
+- **Build/quality:** `lintDebug` passes; debug APK, signed release APK and signed release AAB builds pass; combined
+  coverage **41.1% line / 32.4% branch / 41.4% instruction / 46.5% method**. Production remains HOLD pending fresh
+  review, physical-device hardware-biometric/API 26/end-to-end gates, D-42 component floors and remaining screen
+  refactor. No tag, Play or `/source/` publication has been made.

@@ -1,6 +1,7 @@
 package au.com.webauth.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import au.com.webauth.BuildConfig
 import au.com.webauth.LegacyVaultSource
 import au.com.webauth.VaultCache
@@ -23,6 +24,19 @@ sealed interface StorageMode {
 }
 
 /**
+ * D-56: result of a durable cleanup request. [SchedulingFailed] means the
+ * cleanup obligation itself could not be persisted and must be reported, not
+ * silently described as retrying.
+ */
+sealed interface CleanupOutcome {
+    data object Completed : CleanupOutcome
+    data object PendingRetry : CleanupOutcome
+    data object SchedulingFailed : CleanupOutcome
+
+    val isCompleted: Boolean get() = this is Completed
+}
+
+/**
  * D-22: the single place screens ask "where does vault data live right now?"
  * and the home of the storage lifecycle (cutover, retirement, rotation,
  * account deletion). Screens never decide routing themselves.
@@ -30,6 +44,7 @@ sealed interface StorageMode {
 class VaultStore(
     context: Context,
     val repository: VaultRepository = VaultRepository.getInstance(context.applicationContext),
+    private val cleanupStoreProvider: (Context) -> PendingCleanupStore = { PendingCleanupStore(it) },
 ) {
     private val appContext = context.applicationContext
 
@@ -157,43 +172,49 @@ class VaultStore(
         )
     }
 
-    private fun cleanupStore(): PendingCleanupStore = PendingCleanupStore(appContext)
+    private fun cleanupStore(): PendingCleanupStore = cleanupStoreProvider(appContext)
 
     /**
-     * D-44: after account deletion, drop every local vault record for [email].
-     * If the database is temporarily unavailable the account id is durably
-     * queued and retried on the next launch/unlock; returns false so the caller
-     * can tell the user cleanup is still pending instead of silently pretending.
+     * D-44/D-56: after account deletion, drop every local vault record for
+     * [email]. The obligation is committed before cleanup is attempted; every
+     * persistence result is checked. A true cleanup failure leaves the queued
+     * obligation for the next launch/unlock, while a failed queue write is
+     * reported explicitly as [CleanupOutcome.SchedulingFailed].
      */
-    suspend fun forgetAccountDurably(email: String?): Boolean = withContext(Dispatchers.IO) {
-        val account = email?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return@withContext true
+    suspend fun forgetAccountDurably(email: String?): CleanupOutcome = withContext(Dispatchers.IO) {
+        val account = email?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            ?: return@withContext CleanupOutcome.Completed
+        val store = cleanupStore()
+        if (!store.enqueueAccount(account)) {
+            return@withContext CleanupOutcome.SchedulingFailed
+        }
         try {
             repository.forgetAccount(account)
-            cleanupStore().clearAccount(account)
-            true
+            if (store.clearAccount(account)) CleanupOutcome.Completed else CleanupOutcome.PendingRetry
         } catch (exc: CancellationException) {
             throw exc
         } catch (_: Exception) {
-            cleanupStore().enqueueAccount(account)
-            false
+            CleanupOutcome.PendingRetry
         }
     }
 
     /**
-     * D-44: after key rotation, drop Room rows for the old vault scope. On
-     * failure the scope is durably queued for retry; returns false when pending.
+     * D-44/D-56: after key rotation, drop Room rows for the old vault scope.
+     * The obligation is committed before cleanup is attempted.
      */
-    suspend fun forgetScopeDurably(scope: OperationScope?): Boolean = withContext(Dispatchers.IO) {
-        if (scope == null) return@withContext true
+    suspend fun forgetScopeDurably(scope: OperationScope?): CleanupOutcome = withContext(Dispatchers.IO) {
+        if (scope == null) return@withContext CleanupOutcome.Completed
+        val store = cleanupStore()
+        if (!store.enqueueScope(scope)) {
+            return@withContext CleanupOutcome.SchedulingFailed
+        }
         try {
             repository.forgetScope(scope)
-            cleanupStore().clearScope(scope)
-            true
+            if (store.clearScope(scope)) CleanupOutcome.Completed else CleanupOutcome.PendingRetry
         } catch (exc: CancellationException) {
             throw exc
         } catch (_: Exception) {
-            cleanupStore().enqueueScope(scope)
-            false
+            CleanupOutcome.PendingRetry
         }
     }
 
@@ -224,50 +245,65 @@ class VaultStore(
 }
 
 /**
- * D-44: durable queue of local cleanups whose first attempt failed. Kept in a
- * separate preferences file so clearing the pairing (webauth_vault) cannot
- * erase the retry obligation.
+ * D-44/D-56: durable queue of local cleanups whose first attempt failed. Kept
+ * in a separate preferences file so clearing the pairing (webauth_vault)
+ * cannot erase the retry obligation. Every write uses a synchronous commit,
+ * returns its result, and is serialized so concurrent forget/retry operations
+ * cannot overwrite each other's obligations.
  */
-class PendingCleanupStore(context: Context) {
-    private val prefs = context.applicationContext
-        .getSharedPreferences("webauth_pending_cleanup", Context.MODE_PRIVATE)
+class PendingCleanupStore(
+    context: Context,
+    private val prefs: SharedPreferences = context.applicationContext
+        .getSharedPreferences("webauth_pending_cleanup", Context.MODE_PRIVATE),
+) {
+    fun accounts(): Set<String> = locked { accountsUnlocked() }
 
-    fun accounts(): Set<String> =
+    fun enqueueAccount(accountId: String): Boolean = locked {
+        val normalized = accountId.trim().lowercase()
+        if (normalized.isBlank()) return@locked true
+        val current = accountsUnlocked()
+        if (normalized in current) return@locked true
+        prefs.edit().putStringSet(KEY_ACCOUNTS, HashSet(current + normalized)).commit()
+    }
+
+    fun clearAccount(accountId: String): Boolean = locked {
+        val normalized = accountId.trim().lowercase()
+        val current = accountsUnlocked()
+        if (normalized !in current) return@locked true
+        prefs.edit().putStringSet(KEY_ACCOUNTS, HashSet(current - normalized)).commit()
+    }
+
+    fun scopes(): List<OperationScope> = locked { scopesUnlocked() }
+
+    fun enqueueScope(scope: OperationScope): Boolean = locked {
+        val encoded = "${scope.accountId}\u0000${scope.vaultId}"
+        val current = scopesUnlocked().map { "${it.accountId}\u0000${it.vaultId}" }.toSet()
+        if (encoded in current) return@locked true
+        prefs.edit().putStringSet(KEY_SCOPES, HashSet(current + encoded)).commit()
+    }
+
+    fun clearScope(scope: OperationScope): Boolean = locked {
+        val encoded = "${scope.accountId}\u0000${scope.vaultId}"
+        val current = scopesUnlocked().map { "${it.accountId}\u0000${it.vaultId}" }.toSet()
+        if (encoded !in current) return@locked true
+        prefs.edit().putStringSet(KEY_SCOPES, HashSet(current - encoded)).commit()
+    }
+
+    private fun accountsUnlocked(): Set<String> =
         prefs.getStringSet(KEY_ACCOUNTS, emptySet())?.toSet() ?: emptySet()
 
-    fun enqueueAccount(accountId: String) {
-        val next = accounts() + accountId
-        prefs.edit().putStringSet(KEY_ACCOUNTS, next).commit()
-    }
-
-    fun clearAccount(accountId: String) {
-        val current = accounts()
-        if (accountId !in current) return
-        prefs.edit().putStringSet(KEY_ACCOUNTS, current - accountId).commit()
-    }
-
-    fun scopes(): List<OperationScope> =
-        (prefs.getStringSet(KEY_SCOPES, emptySet())?.toList() ?: emptyList())
+    private fun scopesUnlocked(): List<OperationScope> =
+        (prefs.getStringSet(KEY_SCOPES, emptySet()).orEmpty())
             .mapNotNull { raw ->
                 val parts = raw.split('\u0000', limit = 2)
                 if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) null
                 else OperationScope(parts[0], parts[1])
             }
 
-    fun enqueueScope(scope: OperationScope) {
-        val encoded = "${scope.accountId}\u0000${scope.vaultId}"
-        val next = prefs.getStringSet(KEY_SCOPES, emptySet()).orEmpty().toSet() + encoded
-        prefs.edit().putStringSet(KEY_SCOPES, next).commit()
-    }
-
-    fun clearScope(scope: OperationScope) {
-        val encoded = "${scope.accountId}\u0000${scope.vaultId}"
-        val current = prefs.getStringSet(KEY_SCOPES, emptySet()).orEmpty().toSet()
-        if (encoded !in current) return
-        prefs.edit().putStringSet(KEY_SCOPES, current - encoded).commit()
-    }
+    private inline fun <T> locked(block: () -> T): T = synchronized(LOCK) { block() }
 
     companion object {
+        private val LOCK = Any()
         private const val KEY_ACCOUNTS = "accounts"
         private const val KEY_SCOPES = "scopes"
     }
