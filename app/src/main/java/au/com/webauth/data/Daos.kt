@@ -82,6 +82,9 @@ interface DocumentPublicationDao {
     @Query("SELECT * FROM document_publications WHERE account_id = :accountId ORDER BY vault_id, document_id")
     suspend fun forAccount(accountId: String): List<DocumentPublicationEntity>
 
+    @Query("SELECT local_path FROM document_publications")
+    suspend fun allLocalPaths(): List<String>
+
     @Upsert
     suspend fun upsert(publication: DocumentPublicationEntity)
 

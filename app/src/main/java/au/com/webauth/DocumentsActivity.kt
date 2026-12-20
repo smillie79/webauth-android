@@ -151,17 +151,14 @@ class DocumentsActivity : AppCompatActivity() {
                 fileStore.cleanStaleSelfies(now)
                 // D-55: keep every file referenced by a committed publication
                 // record; clean only unreferenced orphans/stale downloads.
+                // Keep files referenced by any account on this device: the walk
+                // covers every account folder, not just the signed-in one.
                 val store = VaultStore(this@DocumentsActivity)
-                val scope = store.signingScope()
-                if (scope != null) {
-                    val referenced = runCatching {
-                        store.repository.publishedDocumentsForAccount(scope.accountId)
-                            .map { it.localPath }
-                            .toSet()
-                    }.getOrNull()
-                    if (referenced != null) {
-                        fileStore.cleanStaleDocuments(now, referencedPaths = referenced)
-                    }
+                val referenced = runCatching {
+                    store.repository.allPublishedDocumentPaths()
+                }.getOrNull()
+                if (referenced != null) {
+                    fileStore.cleanStaleDocuments(now, referencedPaths = referenced)
                 }
                 fileStore.cleanStalePendingUploads(now)
             }

@@ -2599,6 +2599,16 @@ class VaultRepository(
             db.documentPublicationDao().forAccount(accountId)
         }
 
+    /**
+     * Every committed publication path on this device, for every account.
+     * Startup cleanup walks the whole signed-documents tree, so it must keep
+     * files referenced by any account, not only the one currently signed in.
+     */
+    suspend fun allPublishedDocumentPaths(): Set<String> =
+        withContext(Dispatchers.IO) {
+            db.documentPublicationDao().allLocalPaths().toSet()
+        }
+
     suspend fun putMetadata(scope: OperationScope, key: String, value: String) =
         withContext(Dispatchers.IO) {
             mutex.withLock {

@@ -156,13 +156,27 @@ class DocumentFileStore(private val context: Context) {
                 candidates.add(file)
             }
         }
+        // Folders this pass emptied (and their parents) may be removed now.
+        val emptiedHere = mutableSetOf<File>()
         for (file in candidates) {
             val canonical = runCatching { file.canonicalPath }.getOrNull() ?: continue
             if (canonical in referenced) continue
-            if (file.lastModified() <= cutoff) file.delete()
+            if (file.lastModified() <= cutoff && file.delete()) {
+                var parent = file.parentFile
+                while (parent != null && parent != root) {
+                    emptiedHere.add(parent)
+                    parent = parent.parentFile
+                }
+            }
         }
+        // Any other empty folder must itself be stale. A folder created moments
+        // ago by a download that is about to move its file in must survive, or
+        // that publication fails with a missing directory.
         root.walkBottomUp().forEach { file ->
-            if (file.isDirectory && file != root && file.listFiles()?.isEmpty() == true) {
+            if (file.isDirectory && file != root &&
+                (file in emptiedHere || file.lastModified() <= cutoff) &&
+                file.listFiles()?.isEmpty() == true
+            ) {
                 file.delete()
             }
         }

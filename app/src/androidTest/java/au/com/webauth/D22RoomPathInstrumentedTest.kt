@@ -234,6 +234,42 @@ class D22RoomPathInstrumentedTest {
     }
 
     @Test
+    fun r11CleanupKeepsPublicationsOfEveryAccountOnTheDevice() = runBlocking {
+        val store = DocumentFileStore(context)
+        val mine = VaultScopeIdentity.forSigning("r11-me@example.test")!!
+        val theirs = VaultScopeIdentity.forSigning("r11-other@example.test")!!
+        val myFile = store.publishedDocumentFile(mine, "doc-r11", 1)
+        val theirFile = store.publishedDocumentFile(theirs, "doc-r11", 1)
+        try {
+            for ((owner, file) in listOf(mine to myFile, theirs to theirFile)) {
+                val bytes = "r11-${owner.accountId}"
+                val digest = digestFor(file.parentFile!!, bytes)
+                val result = repo.publishDownloadedDocument(owner, "doc-r11", 1, 1, digest, file.path) {
+                    file.writeText(bytes)
+                }
+                assertEquals(VaultRepository.PublicationResult.Published, result)
+                file.setLastModified(System.currentTimeMillis() - 10_000L)
+            }
+            // The signed-in account must not decide what survives for other
+            // accounts: the cleanup walks every account folder.
+            store.cleanStaleDocuments(
+                nowMillis = System.currentTimeMillis(),
+                ageMillis = 0,
+                referencedPaths = repo.allPublishedDocumentPaths(),
+            )
+            assertTrue("signed-in account's publication kept", myFile.isFile)
+            assertTrue("other account's committed publication kept", theirFile.isFile)
+            assertTrue(
+                repo.resolvePublishedDocument(theirs, "doc-r11")
+                    is VaultRepository.PublishedDocumentResolution.Verified,
+            )
+        } finally {
+            myFile.delete()
+            theirFile.delete()
+        }
+    }
+
+    @Test
     fun d26PublishDownloadedDocumentIsRevisionGuarded() = runBlocking {
         val dir = File(context.cacheDir, "d26-${UUID.randomUUID()}").apply { mkdirs() }
         try {

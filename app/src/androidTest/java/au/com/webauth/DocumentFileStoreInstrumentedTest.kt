@@ -102,4 +102,24 @@ class DocumentFileStoreInstrumentedTest {
             otherAccount.delete()
         }
     }
+
+    @Test
+    fun r11CleanupKeepsFreshEmptyFolderForAnInFlightPublication() {
+        val store = DocumentFileStore(context)
+        val scope = OperationScope("r11-folder@example.test", "signing:v1")
+        // publishedDocumentFile creates the folder; the file is moved in later.
+        val target = store.publishedDocumentFile(scope, "doc-in-flight", 1)
+        val folder = target.parentFile!!
+        try {
+            assertTrue(folder.isDirectory)
+            store.cleanStaleDocuments(nowMillis = System.currentTimeMillis())
+            assertTrue("a fresh empty folder must survive a normal cleanup pass", folder.isDirectory)
+            folder.setLastModified(System.currentTimeMillis() - 2 * 24 * 60 * 60 * 1000L)
+            store.cleanStaleDocuments(nowMillis = System.currentTimeMillis())
+            assertFalse("a stale empty folder is removed", folder.exists())
+        } finally {
+            target.delete()
+            folder.delete()
+        }
+    }
 }
