@@ -181,6 +181,18 @@ release/AAB builds pass; coverage 38.5% line / 29.0% branch (39.1% instruction, 
 - **Server:** CT106 `webauth-docs` adds UUID document-ID validation (`_valid_document_id`) on document routes; backup
   in `/root/webauth-round10-backup-20261220/` (plus prior round-9 backup). Services active and `/healthz` OK.
 - **Build/quality:** `lintDebug` passes; debug APK, signed release APK and signed release AAB builds pass; combined
-  coverage **41.1% line / 32.4% branch / 41.4% instruction / 46.5% method**. Production remains HOLD pending fresh
+  coverage **41.3% line / 32.6% branch / 41.6% instruction / 46.6% method**. Production remains HOLD pending fresh
   review, physical-device hardware-biometric/API 26/end-to-end gates, D-42 component floors and remaining screen
   refactor. No tag, Play or `/source/` publication has been made.
+
+## R-4/R-5 cleanup follow-up verification (2026-12-20; `ab5985b`)
+
+- **Android:** 163 JVM unit tests and 115 instrumentation tests pass on API 34 emulator with default cutover and
+  `-PwebauthRoomCutover=false`. Added `r11CleanupKeepsPublicationsOfEveryAccountOnTheDevice` (R-4: startup cleanup
+  preserves committed publication paths for every account on the device, not just the signed-in account) and
+  `r11CleanupKeepsFreshEmptyFolderForAnInFlightPublication` (R-5: a fresh empty folder reserved by an in-flight
+  download survives cleanup, while stale empty folders and folders emptied by the pass are removed).
+- **Build/quality:** `lintDebug`, debug APK, signed release APK and signed release AAB pass; combined coverage
+  **41.3% line / 32.6% branch / 41.6% instruction / 46.6% method**.
+- **Server/real-server:** unchanged from round 10 (28 safe review checks + 38 regression checks; zero new bounces).
+- Production remains HOLD; no tag, Play or `/source/` publication.
